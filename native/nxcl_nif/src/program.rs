@@ -876,9 +876,21 @@ mod tests {
         ops: Vec<Op>,
         outputs: Vec<usize>,
     ) -> Program {
+        let typed: Vec<_> = inputs.iter().map(|shape| (F32, shape.clone())).collect();
+        program_typed(ctx, &typed, consts, ops, outputs)
+    }
+
+    /// `program` with a type for each input.
+    fn program_typed(
+        ctx: &DeviceCtx,
+        inputs: &[(DType, Vec<usize>)],
+        consts: Vec<(DType, ConstVal)>,
+        ops: Vec<Op>,
+        outputs: Vec<usize>,
+    ) -> Program {
         let mut infos: Vec<SlotInfo> = inputs
             .iter()
-            .map(|shape| SlotInfo::buffer(F32, shape.clone()))
+            .map(|(dtype, shape)| SlotInfo::buffer(*dtype, shape.clone()))
             .collect();
         let n_consts = consts.len();
         for (dtype, value) in consts {
@@ -1320,5 +1332,404 @@ mod tests {
         // A source that does not build adds nothing to the cache.
         assert!(kernel::cached(&ctx, "garbage", "k", "").is_err());
         assert_eq!(cache_len(&ctx), 1);
+    }
+
+    // Result checks. Each test runs a decoded-style program on a device and
+    // compares the output with a literal or with a host model written from the
+    // op's definition. Inputs hold the cases a wrong formula gets wrong: NaN,
+    // signed zero, ties, and shift counts at and past the width.
+    mod results {
+        use super::*;
+
+        const BF16: DType = DType::new(Kind::Bf, 16);
+        const S8: DType = DType::new(Kind::S, 8);
+        const U8: DType = DType::new(Kind::U, 8);
+        const S32: DType = DType::new(Kind::S, 32);
+        const U32: DType = DType::new(Kind::U, 32);
+
+        fn f32_bytes(v: &[f32]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_ne_bytes()).collect()
+        }
+
+        fn i32_bytes(v: &[i32]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_ne_bytes()).collect()
+        }
+
+        /// One run of `p` on inputs of these bytes: the bytes of its first output.
+        /// The constants after the inputs take `None`, as `eval` wants.
+        fn run_bytes(ctx: &DeviceCtx, p: &Program, inputs: &[Vec<u8>]) -> Vec<u8> {
+            let mut bufs: Vec<_> = inputs
+                .iter()
+                .map(|b| Some(Arc::new(DeviceBuffer::create_with_data(ctx, b).unwrap())))
+                .collect();
+            bufs.resize(p.n_external, None);
+            let outs = p.eval(ctx, &ctx.queue, bufs).unwrap();
+            outs[0].read(ctx, outs[0].size).unwrap()
+        }
+
+        fn run_f32(ctx: &DeviceCtx, p: &Program, inputs: &[Vec<f32>]) -> Vec<f32> {
+            let bytes: Vec<Vec<u8>> = inputs.iter().map(|v| f32_bytes(v)).collect();
+            let out = run_bytes(ctx, p, &bytes);
+            let (chunks, rest) = out.as_chunks::<4>();
+            assert!(rest.is_empty());
+            chunks.iter().map(|c| f32::from_ne_bytes(*c)).collect()
+        }
+
+        /// Equal bit for bit, except that any NaN equals any NaN. A failure names
+        /// the first cell that differs.
+        fn assert_same(got: &[f32], want: &[f32]) {
+            assert_eq!(got.len(), want.len(), "the lengths differ");
+            let differs =
+                |(g, w): &(&f32, &f32)| !((g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits());
+            if let Some((i, (g, w))) = got.iter().zip(want).enumerate().find(|(_, p)| differs(p)) {
+                panic!(
+                    "cell {i}: got {g:?} ({:#x}), want {w:?} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
+
+        /// Equal cell by cell. A failure names the first cell that differs and
+        /// the inputs `case` shows for it.
+        fn assert_cells<T: PartialEq + std::fmt::Debug>(
+            got: &[T],
+            want: &[T],
+            case: impl Fn(usize) -> String,
+        ) {
+            assert_eq!(got.len(), want.len(), "the lengths differ");
+            if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                panic!("{}: got {:?}, want {:?}", case(i), got[i], want[i]);
+            }
+        }
+
+        #[test]
+        fn clip_sends_nan_to_the_lower_bound() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let consts = vec![(F32, ConstVal::Float(-1.0)), (F32, ConstVal::Float(1.0))];
+            let ops: Vec<Op> = vec![("clip", vec![0, 1, 2], F32, vec![6], vec![])];
+            let p = program(&ctx, &[vec![6]], consts, ops, vec![3]);
+            let x = vec![f32::NAN, 5.0, -5.0, 0.5, f32::INFINITY, f32::NEG_INFINITY];
+            let got = run_f32(&ctx, &p, &[x]);
+            assert_same(&got, &[-1.0, 1.0, -1.0, 0.5, 1.0, -1.0]);
+        }
+
+        #[test]
+        fn max_and_min_return_nan_when_either_side_is_nan() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            for op in ["max", "min"] {
+                let ops: Vec<Op> = vec![(op, vec![0, 1], F32, vec![2], vec![])];
+                let p = program(&ctx, &[vec![2], vec![2]], vec![], ops, vec![2]);
+                let got = run_f32(&ctx, &p, &[vec![f32::NAN, 1.0], vec![2.0, f32::NAN]]);
+                assert!(got.iter().all(|v| v.is_nan()), "{op}: {got:?}");
+            }
+            // Without NaN the ops pick the larger and the smaller value.
+            let ops: Vec<Op> = vec![
+                ("max", vec![0, 1], F32, vec![3], vec![]),
+                ("min", vec![0, 1], F32, vec![3], vec![]),
+            ];
+            let p = program(&ctx, &[vec![3], vec![3]], vec![], ops.clone(), vec![2]);
+            let a = vec![1.0, -3.0, 4.0];
+            let b = vec![2.0, -4.0, 4.0];
+            assert_same(
+                &run_f32(&ctx, &p, &[a.clone(), b.clone()]),
+                &[2.0, -3.0, 4.0],
+            );
+            let p = program(&ctx, &[vec![3], vec![3]], vec![], ops, vec![3]);
+            assert_same(&run_f32(&ctx, &p, &[a, b]), &[1.0, -4.0, 4.0]);
+        }
+
+        #[test]
+        fn sign_keeps_nan_and_signed_zero() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let ops: Vec<Op> = vec![("sign", vec![0], F32, vec![6], vec![])];
+            let p = program(&ctx, &[vec![6]], vec![], ops, vec![1]);
+            let x = vec![-2.5, 0.0, -0.0, f32::NAN, 3.0, f32::INFINITY];
+            let got = run_f32(&ctx, &p, &[x]);
+            assert_same(&got, &[-1.0, 0.0, -0.0, f32::NAN, 1.0, 1.0]);
+        }
+
+        #[test]
+        fn round_sends_ties_away_from_zero() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let ops: Vec<Op> = vec![("round", vec![0], F32, vec![8], vec![])];
+            let p = program(&ctx, &[vec![8]], vec![], ops, vec![1]);
+            let x = vec![0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.49, -2.51];
+            let got = run_f32(&ctx, &p, &[x]);
+            assert_same(&got, &[1.0, 2.0, 3.0, -1.0, -2.0, -3.0, 0.0, -3.0]);
+        }
+
+        /// The bf16 bits of a number that is not NaN, rounded to nearest, ties
+        /// to even, from the f32 bits: keep the top 16 bits and look at the 16
+        /// that go.
+        fn bf16_model(f: f32) -> u16 {
+            let bits = f.to_bits();
+            let (keep, dropped) = ((bits >> 16) as u16, bits & 0xffff);
+            if dropped > 0x8000 || (dropped == 0x8000 && keep & 1 == 1) {
+                // A carry out of the mantissa moves into the exponent, which
+                // is the right result: the next power of two, or infinity.
+                keep + 1
+            } else {
+                keep
+            }
+        }
+
+        #[test]
+        fn f32_to_bf16_rounds_ties_to_even() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let ops: Vec<Op> = vec![("as_type", vec![0], BF16, vec![12], vec![])];
+            let p = program(&ctx, &[vec![12]], vec![], ops, vec![1]);
+            let bits = [
+                0x3f80_8000, // tie, the kept half is even: rounds down
+                0x3f81_8000, // tie, the kept half is odd: rounds up
+                0x3f80_8001, // above a tie
+                0x3f80_7fff, // below a tie
+                0xbf81_8000, // a negative tie
+                0x3f80_0000, // exact
+                0x7f7f_ffff, // the largest f32 rounds up to infinity
+                0x7f80_0000, // infinity
+                0xff80_0000, // negative infinity
+                0x8000_0000, // negative zero
+                0x7fc0_0000, // quiet NaN
+                0x7f80_0001, // NaN with the payload in the dropped bits
+            ];
+            let x: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
+            let out = run_bytes(&ctx, &p, &[f32_bytes(&x)]);
+            let got: Vec<u16> = out
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_ne_bytes(*c))
+                .collect();
+            assert_eq!(got.len(), x.len());
+            for ((g, f), b) in got.iter().zip(&x).zip(bits) {
+                if f.is_nan() {
+                    // The mantissa of a NaN is free; the exponent and a set
+                    // mantissa bit are not.
+                    assert!(g & 0x7f80 == 0x7f80 && g & 0x7f != 0, "{b:#x}: {g:#x}");
+                } else {
+                    let want = bf16_model(*f);
+                    assert_eq!(*g, want, "{b:#x}: got {g:#x}, want {want:#x}");
+                }
+            }
+            // The ties and the exact value, as literals.
+            assert_eq!(&got[..6], &[0x3f80, 0x3f82, 0x3f81, 0x3f80, 0xbf82, 0x3f80]);
+            assert_eq!(&got[6..10], &[0x7f80, 0x7f80, 0xff80, 0x8000]);
+        }
+
+        #[test]
+        fn window_sum_adds_the_cells_the_window_covers() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let (rows, cols) = (6usize, 8usize);
+            // A 2x2 window with strides [2, 1], dilations [1, 2] and padding
+            // (1, 0) on the rows and (0, 1) on the columns.
+            let (dims, strides, dil) = ([2usize, 2], [2usize, 1], [1usize, 2]);
+            let (low, high) = ([1usize, 0], [0usize, 1]);
+            let out_len = |n: usize, d: usize| {
+                (n + low[d] + high[d] - (dil[d] * (dims[d] - 1) + 1)) / strides[d] + 1
+            };
+            let (out_rows, out_cols) = (out_len(rows, 0), out_len(cols, 1));
+            let x: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i * 7) % 11) as f32 - 4.0)
+                .collect();
+            // A window cell outside the input adds zero.
+            let at = |r: usize, c: usize| {
+                let (r, c) = (r as i64 - low[0] as i64, c as i64 - low[1] as i64);
+                if r < 0 || c < 0 || r >= rows as i64 || c >= cols as i64 {
+                    0.0
+                } else {
+                    x[r as usize * cols + c as usize]
+                }
+            };
+            let mut want = Vec::new();
+            for i in 0..out_rows {
+                for j in 0..out_cols {
+                    let mut sum = 0.0;
+                    for a in 0..dims[0] {
+                        for b in 0..dims[1] {
+                            sum += at(i * strides[0] + a * dil[0], j * strides[1] + b * dil[1]);
+                        }
+                    }
+                    want.push(sum);
+                }
+            }
+            let attrs = ints(&[2, 2, 2, 1, 1, 2, 1, 0, 0, 1]);
+            let ops: Vec<Op> = vec![("window_sum", vec![0], F32, vec![out_rows, out_cols], attrs)];
+            let p = program(&ctx, &[vec![rows, cols]], vec![], ops, vec![1]);
+            assert_same(&run_f32(&ctx, &p, &[x]), &want);
+        }
+
+        #[test]
+        fn cumulative_sum_carries_the_total_across_blocks() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let (lines, n) = (2usize, 600usize);
+            // Both lines hold small integers of both signs, so every partial
+            // sum is exact in f32.
+            let x: Vec<f32> = (0..lines * n)
+                .map(|i| match i / n {
+                    0 => ((i % n) * 7 % 13) as f32,
+                    _ => ((i % n) % 5) as f32 - 2.0,
+                })
+                .collect();
+            for reverse in [0, 1] {
+                let ops: Vec<Op> = vec![(
+                    "cumulative_sum",
+                    vec![0],
+                    F32,
+                    vec![lines, n],
+                    ints(&[1, reverse]),
+                )];
+                let p = program(&ctx, &[vec![lines, n]], vec![], ops, vec![1]);
+                match &p.steps[0] {
+                    Step::Launch(l) => assert!(l.passes.len() > 1, "the scan has one block"),
+                    Step::Alias { .. } => panic!("the scan is an alias"),
+                }
+                let mut want = vec![0.0f32; lines * n];
+                for (src, dst) in x.chunks(n).zip(want.chunks_mut(n)) {
+                    let mut running = 0.0;
+                    let order: Vec<usize> = if reverse == 1 {
+                        (0..n).rev().collect()
+                    } else {
+                        (0..n).collect()
+                    };
+                    for k in order {
+                        running += src[k];
+                        dst[k] = running;
+                    }
+                }
+                assert_same(&run_f32(&ctx, &p, std::slice::from_ref(&x)), &want);
+            }
+        }
+
+        /// Counts 0 to `max` against each of `values`: both operand lists.
+        fn shift_cases<T: Copy>(values: &[T], max: u8) -> (Vec<T>, Vec<u8>) {
+            let mut a = Vec::new();
+            let mut c = Vec::new();
+            for &v in values {
+                for count in 0..=max {
+                    a.push(v);
+                    c.push(count);
+                }
+            }
+            (a, c)
+        }
+
+        fn i32s(bytes: &[u8]) -> Vec<i32> {
+            let (chunks, rest) = bytes.as_chunks::<4>();
+            assert!(rest.is_empty());
+            chunks.iter().map(|c| i32::from_ne_bytes(*c)).collect()
+        }
+
+        fn u32s(bytes: &[u8]) -> Vec<u32> {
+            let (chunks, rest) = bytes.as_chunks::<4>();
+            assert!(rest.is_empty());
+            chunks.iter().map(|c| u32::from_ne_bytes(*c)).collect()
+        }
+
+        #[test]
+        fn shifts_of_8_bit_integers_follow_the_width() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let signed = [-128i8, -100, -1, 0, 1, 100, 127];
+            let (a, c) = shift_cases(&signed, 9);
+            let n = a.len();
+            let ops: Vec<Op> = vec![("right_shift", vec![0, 1], S8, vec![n], vec![])];
+            let inputs = [(S8, vec![n]), (S8, vec![n])];
+            let p = program_typed(&ctx, &inputs, vec![], ops, vec![2]);
+            let bytes = |v: &[i8]| v.iter().map(|&x| x as u8).collect::<Vec<u8>>();
+            let counts: Vec<i8> = c.iter().map(|&x| x as i8).collect();
+            let got = run_bytes(&ctx, &p, &[bytes(&a), bytes(&counts)]);
+            let got: Vec<i8> = got.iter().map(|&x| x as i8).collect();
+            // An arithmetic shift by a count past the width keeps the sign.
+            let want: Vec<i8> = a.iter().zip(&c).map(|(&v, &k)| v >> k.min(7)).collect();
+            assert_cells(&got, &want, |i| format!("{} >> {}", a[i], c[i]));
+
+            let unsigned = [0u8, 1, 3, 127, 128, 200, 255];
+            let (a, c) = shift_cases(&unsigned, 9);
+            let ops: Vec<Op> = vec![("left_shift", vec![0, 1], U8, vec![n], vec![])];
+            let inputs = [(U8, vec![n]), (U8, vec![n])];
+            let p = program_typed(&ctx, &inputs, vec![], ops, vec![2]);
+            let got = run_bytes(&ctx, &p, &[a.clone(), c.clone()]);
+            let want: Vec<u8> = a
+                .iter()
+                .zip(&c)
+                .map(|(&v, &k)| v.checked_shl(k as u32).unwrap_or(0))
+                .collect();
+            assert_cells(&got, &want, |i| format!("{} << {}", a[i], c[i]));
+        }
+
+        #[test]
+        fn shifts_of_32_bit_integers_follow_the_width() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let signed = [i32::MIN, -12345, -1, 0, 1, 12345, i32::MAX];
+            let (a, c) = shift_cases(&signed, 40);
+            let n = a.len();
+            let counts: Vec<i32> = c.iter().map(|&x| x as i32).collect();
+            let ops: Vec<Op> = vec![("right_shift", vec![0, 1], S32, vec![n], vec![])];
+            let inputs = [(S32, vec![n]), (S32, vec![n])];
+            let p = program_typed(&ctx, &inputs, vec![], ops, vec![2]);
+            let got = i32s(&run_bytes(&ctx, &p, &[i32_bytes(&a), i32_bytes(&counts)]));
+            let want: Vec<i32> = a.iter().zip(&c).map(|(&v, &k)| v >> k.min(31)).collect();
+            assert_cells(&got, &want, |i| format!("{} >> {}", a[i], c[i]));
+
+            let unsigned = [0u32, 1, 3, 0x8000_0000, 0xffff_ffff, 0x1234_5678];
+            let (a, c) = shift_cases(&unsigned, 40);
+            let n = a.len();
+            let words = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+            let counts: Vec<u32> = c.iter().map(|&x| x as u32).collect();
+            let ops: Vec<Op> = vec![("left_shift", vec![0, 1], U32, vec![n], vec![])];
+            let inputs = [(U32, vec![n]), (U32, vec![n])];
+            let p = program_typed(&ctx, &inputs, vec![], ops, vec![2]);
+            let got = u32s(&run_bytes(&ctx, &p, &[words(&a), words(&counts)]));
+            let want: Vec<u32> = a
+                .iter()
+                .zip(&c)
+                .map(|(&v, &k)| v.checked_shl(k as u32).unwrap_or(0))
+                .collect();
+            assert_cells(&got, &want, |i| format!("{:#x} << {}", a[i], c[i]));
+        }
+
+        #[test]
+        fn quotient_truncates_and_wraps_the_smallest_value() {
+            let Some(ctx) = device() else {
+                eprintln!("no OpenCL device: skipped");
+                return;
+            };
+            let a = [i32::MIN, i32::MIN, 7, -7, 7, -7, i32::MAX, 5, -5, 0];
+            let b = [-1, 1, 2, 2, -2, -2, -1, -1, -1, 5];
+            let n = a.len();
+            let ops: Vec<Op> = vec![("quotient", vec![0, 1], S32, vec![n], vec![])];
+            let inputs = [(S32, vec![n]), (S32, vec![n])];
+            let p = program_typed(&ctx, &inputs, vec![], ops, vec![2]);
+            let got = i32s(&run_bytes(&ctx, &p, &[i32_bytes(&a), i32_bytes(&b)]));
+            let want: Vec<i32> = a.iter().zip(&b).map(|(&x, &y)| x.wrapping_div(y)).collect();
+            assert_cells(&got, &want, |i| format!("{} / {}", a[i], b[i]));
+        }
     }
 }
