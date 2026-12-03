@@ -360,6 +360,15 @@ pub mod test_support {
         }
     }
 
+    /// The first device, or `None` when there is no OpenCL library or device.
+    pub fn device() -> Option<crate::device_ctx::DeviceCtx> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::device_ctx::DeviceCtx::new(None, 0).ok()
+        }))
+        .ok()
+        .flatten()
+    }
+
     /// The plan on a device with every extension and Apple's limits.
     pub fn plan(i: &Instr) -> Plan {
         generate_plan(i, &Caps::all(), &Limits::apple()).unwrap()

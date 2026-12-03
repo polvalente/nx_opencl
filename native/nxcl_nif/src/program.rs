@@ -824,7 +824,9 @@ fn plan_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::test_support::{device, ints};
     use crate::codegen::types::Kind;
+    use std::sync::Weak;
 
     #[test]
     fn byte_sizes_that_overflow_name_the_buffer() {
@@ -849,5 +851,429 @@ mod tests {
         assert_eq!(part_value(ConstVal::Int(3)).unwrap(), 3.0);
         assert_eq!(part_value(ConstVal::Float(1.5)).unwrap(), 1.5);
         assert!(part_value(ConstVal::Complex(1.0, 2.0)).is_err());
+    }
+
+    // Leak checks. Each test runs a program on a device of its own and counts the
+    // `Arc` handles of the buffers it passed in and got back. A buffer that
+    // `eval` keeps alive after it returns shows as a count above what the test
+    // holds, or as a `Weak` that still upgrades after the test drops every handle.
+    // The checks see buffers that cross the `eval` boundary only: scratch
+    // buffers and intermediates die inside `eval`.
+
+    const F32: DType = DType::new(Kind::F, 32);
+
+    /// An instruction by operand slots: op, operands, out type, out shape, attrs.
+    type Op<'a> = (&'a str, Vec<usize>, DType, Vec<usize>, Vec<Attr>);
+
+    /// A program built the way `decode` builds one, without a wire term: each
+    /// instruction goes through `route`, so the alias or launch choice and the
+    /// kernels are the ones a decoded program has. Inputs come first, then
+    /// scalar constants, then one slot per instruction.
+    fn program(
+        ctx: &DeviceCtx,
+        inputs: &[Vec<usize>],
+        consts: Vec<(DType, ConstVal)>,
+        ops: Vec<Op>,
+        outputs: Vec<usize>,
+    ) -> Program {
+        let mut infos: Vec<SlotInfo> = inputs
+            .iter()
+            .map(|shape| SlotInfo::buffer(F32, shape.clone()))
+            .collect();
+        let n_consts = consts.len();
+        for (dtype, value) in consts {
+            infos.push(SlotInfo {
+                dtype: Some(dtype),
+                shape: Vec::new(),
+                constant: Some(encode_const(dtype, value).unwrap()),
+            });
+        }
+        let n_external = infos.len();
+        let mut layout = Layout {
+            n_inputs: inputs.len(),
+            n_captures: 0,
+            n_consts,
+            n_external,
+            infos,
+        };
+        let mut steps = Vec::new();
+        for (i, (op, operands, out_dtype, out_shape, attrs)) in ops.into_iter().enumerate() {
+            layout
+                .infos
+                .push(SlotInfo::buffer(out_dtype, out_shape.clone()));
+            let d = Decoded {
+                op: op.to_string(),
+                operands,
+                out_dtype,
+                out_shape,
+                attrs,
+                out: n_external + i,
+            };
+            steps.push(route(ctx, &layout, d).unwrap());
+        }
+        let (free_after, free_first) = liveness(n_external, &steps, &outputs);
+        let const_buffers = upload_constants(ctx, &layout, &steps, &outputs).unwrap();
+        let uses_flag = steps.iter().any(Step::uses_flag);
+        Program {
+            n_external,
+            steps,
+            outputs,
+            free_after,
+            free_first,
+            const_buffers,
+            uses_flag,
+        }
+    }
+
+    fn upload(ctx: &DeviceCtx, values: &[f32]) -> Arc<DeviceBuffer> {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        Arc::new(DeviceBuffer::create_with_data(ctx, &bytes).unwrap())
+    }
+
+    fn download(ctx: &DeviceCtx, buf: &DeviceBuffer) -> Vec<f32> {
+        let bytes = buf.read(ctx, buf.size).unwrap();
+        let (chunks, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        chunks.iter().map(|c| f32::from_ne_bytes(*c)).collect()
+    }
+
+    fn gone<T>(weak: &Weak<T>) -> bool {
+        weak.upgrade().is_none()
+    }
+
+    fn is_launch(step: &Step) -> bool {
+        matches!(step, Step::Launch(_))
+    }
+
+    fn is_alias(step: &Step) -> bool {
+        matches!(step, Step::Alias { .. })
+    }
+
+    /// Runs `p` `runs` times on fresh inputs holding `values`, and checks after
+    /// each run that `eval` kept no handle: every input and the single output
+    /// have a count of one, and every buffer is gone once the test drops it.
+    /// Returns the output values of the last run.
+    fn run_and_count(ctx: &DeviceCtx, p: &Program, values: &[Vec<f32>], runs: usize) -> Vec<f32> {
+        let mut weaks = Vec::new();
+        let mut last = Vec::new();
+        for _ in 0..runs {
+            let inputs: Vec<_> = values.iter().map(|v| upload(ctx, v)).collect();
+            weaks.extend(inputs.iter().map(Arc::downgrade));
+            let externals = inputs.iter().map(|b| Some(b.clone())).collect();
+            let mut outs = p.eval(ctx, &ctx.queue, externals).unwrap();
+            for b in &inputs {
+                assert_eq!(Arc::strong_count(b), 1, "an input kept a handle");
+            }
+            assert_eq!(outs.len(), 1);
+            let out = outs.pop().unwrap();
+            assert_eq!(Arc::strong_count(&out), 1, "the output has a second handle");
+            let out_weak = Arc::downgrade(&out);
+            // The read waits for the queue, so no command still holds the output.
+            last = download(ctx, &out);
+            lock(&ctx.queue).finish().unwrap();
+            assert_eq!(out.buffer.reference_count().unwrap(), 1);
+            drop(out);
+            assert!(gone(&out_weak), "the output outlived its last handle");
+            weaks.push(out_weak);
+            drop(inputs);
+            assert!(weaks.iter().all(gone), "a buffer outlived its last handle");
+        }
+        last
+    }
+
+    #[test]
+    fn launch_and_alias_release_every_buffer() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        // add launches a kernel; reshape shares its output buffer.
+        let ops: Vec<Op> = vec![
+            ("add", vec![0, 1], F32, vec![4], vec![]),
+            ("reshape", vec![2], F32, vec![2, 2], vec![]),
+        ];
+        let p = program(&ctx, &[vec![4], vec![4]], vec![], ops, vec![3]);
+        assert!(is_launch(&p.steps[0]) && is_alias(&p.steps[1]));
+        let a = vec![1.0, 2.0, 3.0, 4.0];
+        let b = vec![10.0, 20.0, 30.0, 40.0];
+        let out = run_and_count(&ctx, &p, &[a, b], 100);
+        assert_eq!(out, [11.0, 22.0, 33.0, 44.0]);
+    }
+
+    #[test]
+    fn scratch_passes_release_every_buffer() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let ops: Vec<Op> = vec![("sum", vec![0], F32, vec![2], ints(&[1]))];
+        let p = program(&ctx, &[vec![2, 100_000]], vec![], ops, vec![1]);
+        match &p.steps[0] {
+            Step::Launch(l) => {
+                assert!(!l.scratch.is_empty(), "the sum has no scratch buffer");
+                assert!(l.passes.len() > 1, "the sum has one pass");
+            }
+            Step::Alias { .. } => panic!("the sum is an alias"),
+        }
+        let out = run_and_count(&ctx, &p, &[vec![1.0; 200_000]], 20);
+        assert_eq!(out, [100_000.0, 100_000.0]);
+    }
+
+    #[test]
+    fn outputs_that_share_a_buffer_count_each_handle() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let ops: Vec<Op> = vec![
+            ("add", vec![0, 1], F32, vec![4], vec![]),
+            ("reshape", vec![2], F32, vec![2, 2], vec![]),
+        ];
+        // Both the launch output and its alias leave the program.
+        let p = program(&ctx, &[vec![4], vec![4]], vec![], ops, vec![2, 3]);
+        assert!(is_launch(&p.steps[0]) && is_alias(&p.steps[1]));
+        let a = upload(&ctx, &[1.0; 4]);
+        let b = upload(&ctx, &[2.0; 4]);
+        let outs = p
+            .eval(&ctx, &ctx.queue, vec![Some(a.clone()), Some(b.clone())])
+            .unwrap();
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 1);
+        let [first, second]: [Arc<DeviceBuffer>; 2] = outs.try_into().ok().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(Arc::strong_count(&first), 2);
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(!gone(&weak), "one handle is left");
+        assert_eq!(Arc::strong_count(&second), 1);
+        drop(second);
+        assert!(gone(&weak), "the buffer outlived both outputs");
+    }
+
+    #[test]
+    fn an_input_returned_as_output_keeps_one_extra_handle() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let p = program(&ctx, &[vec![4]], vec![], vec![], vec![0]);
+        let a = upload(&ctx, &[1.0; 4]);
+        let weak = Arc::downgrade(&a);
+        let mut outs = p.eval(&ctx, &ctx.queue, vec![Some(a.clone())]).unwrap();
+        let out = outs.pop().unwrap();
+        assert!(Arc::ptr_eq(&a, &out));
+        assert_eq!(Arc::strong_count(&a), 2);
+        drop(out);
+        assert_eq!(Arc::strong_count(&a), 1);
+        drop(a);
+        assert!(gone(&weak));
+    }
+
+    #[test]
+    fn a_constant_buffer_belongs_to_the_program() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        // An alias reads the constant as a buffer; elementwise and movement
+        // kernels take a constant by value and would leave `const_buffers` empty.
+        let consts = vec![(F32, ConstVal::Float(2.0))];
+        let ops: Vec<Op> = vec![("reshape", vec![0], F32, vec![1], vec![])];
+        let p = program(&ctx, &[], consts, ops, vec![1]);
+        assert!(is_alias(&p.steps[0]));
+        assert!(!p.const_buffers.is_empty());
+        let (_, shared) = &p.const_buffers[0];
+        let weak = Arc::downgrade(shared);
+        assert_eq!(Arc::strong_count(shared), 1);
+        for _ in 0..3 {
+            let mut outs = p.eval(&ctx, &ctx.queue, vec![None]).unwrap();
+            let out = outs.pop().unwrap();
+            assert!(Arc::ptr_eq(&p.const_buffers[0].1, &out));
+            assert_eq!(Arc::strong_count(&out), 2);
+            assert_eq!(download(&ctx, &out), [2.0]);
+            drop(out);
+            assert_eq!(Arc::strong_count(&p.const_buffers[0].1), 1);
+        }
+        drop(p);
+        assert!(gone(&weak), "the constant outlived the program");
+    }
+
+    #[test]
+    fn a_failed_run_releases_the_inputs_it_got() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        // The sum reads a missing input, after `eval` made its output and scratch
+        // buffers. The add never runs, but `x` is in the slots.
+        let ops: Vec<Op> = vec![
+            ("sum", vec![1], F32, vec![2], ints(&[1])),
+            ("add", vec![0, 0], F32, vec![4], vec![]),
+        ];
+        let p = program(&ctx, &[vec![4], vec![2, 100_000]], vec![], ops, vec![3]);
+        match &p.steps[0] {
+            Step::Launch(l) => assert!(!l.scratch.is_empty() && l.passes.len() > 1),
+            Step::Alias { .. } => panic!("the sum is an alias"),
+        }
+        assert!(is_launch(&p.steps[1]));
+        let x = upload(&ctx, &[1.0; 4]);
+        let weak = Arc::downgrade(&x);
+        for _ in 0..20 {
+            let err = match p.eval(&ctx, &ctx.queue, vec![Some(x.clone()), None]) {
+                Ok(_) => panic!("a missing input did not fail the run"),
+                Err(e) => e,
+            };
+            assert!(err.contains("was not given"), "{err}");
+            assert_eq!(Arc::strong_count(&x), 1, "a failed run kept the input");
+        }
+        drop(x);
+        assert!(gone(&weak));
+    }
+
+    // Kernel cache checks. Each test builds programs on a device of its own, so
+    // the cache starts empty and the counts do not depend on test order. One
+    // `Arc` in the cache means one build: `kernel::cached` is the only caller of
+    // `CompiledKernel::compile`. The map size alone misses a lookup that is
+    // skipped but still inserts, so each test also compares `Arc` identity.
+
+    /// The kernel of a one-launch, one-pass program. It borrows, so it adds no
+    /// handle to the counts the tests read.
+    fn kernel_of(p: &Program) -> &Arc<CompiledKernel> {
+        match &p.steps[0] {
+            Step::Launch(l) => {
+                assert_eq!(l.passes.len(), 1, "the program has more than one pass");
+                &l.passes[0].kernel
+            }
+            Step::Alias { .. } => panic!("the first step is an alias"),
+        }
+    }
+
+    /// The bytes of every scalar argument of the first pass.
+    fn scalars(p: &Program) -> Vec<Vec<u8>> {
+        match &p.steps[0] {
+            Step::Launch(l) => l.passes[0]
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    Arg::Scalar(bytes) => Some(bytes.clone()),
+                    _ => None,
+                })
+                .collect(),
+            Step::Alias { .. } => panic!("the first step is an alias"),
+        }
+    }
+
+    fn cache_len(ctx: &DeviceCtx) -> usize {
+        lock(&ctx.kernels).len()
+    }
+
+    #[test]
+    fn reduce_with_an_add_body_shares_the_kernel_of_sum() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        // A body of one op, `add(v0, v1)`, then the axes: the sum written out.
+        let body = vec![
+            Attr::Int(1),
+            Attr::Atom("add".to_string()),
+            Attr::Int(0),
+            Attr::Int(1),
+            Attr::Int(1),
+        ];
+        let sum: Vec<Op> = vec![("sum", vec![0], F32, vec![3], ints(&[1]))];
+        let reduce: Vec<Op> = vec![("reduce", vec![0], F32, vec![3], body)];
+        assert_eq!(cache_len(&ctx), 0);
+        let a = program(&ctx, &[vec![3, 100]], vec![], sum, vec![1]);
+        assert_eq!(cache_len(&ctx), 1);
+        let b = program(&ctx, &[vec![3, 100]], vec![], reduce, vec![1]);
+        assert_eq!(cache_len(&ctx), 1, "the reduce built a second kernel");
+        assert!(Arc::ptr_eq(kernel_of(&a), kernel_of(&b)));
+        // The map, the sum program and the reduce program.
+        assert_eq!(Arc::strong_count(kernel_of(&a)), 3);
+        // Row `r` holds `r + 1` a hundred times.
+        let values: Vec<f32> = (0..300).map(|i| (i / 100 + 1) as f32).collect();
+        let want = [100.0, 200.0, 300.0];
+        assert_eq!(
+            run_and_count(&ctx, &a, std::slice::from_ref(&values), 1),
+            want
+        );
+        assert_eq!(
+            run_and_count(&ctx, &b, std::slice::from_ref(&values), 1),
+            want
+        );
+        drop(a);
+        assert_eq!(Arc::strong_count(kernel_of(&b)), 2);
+    }
+
+    #[test]
+    fn a_constant_value_does_not_change_the_kernel() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let build = |v: f64| {
+            let ops: Vec<Op> = vec![("multiply", vec![0, 1], F32, vec![4], vec![])];
+            let consts = vec![(F32, ConstVal::Float(v))];
+            program(&ctx, &[vec![4]], consts, ops, vec![2])
+        };
+        let a = build(1.0);
+        let b = build(7.5);
+        assert_eq!(cache_len(&ctx), 1, "a constant value built a second kernel");
+        assert!(Arc::ptr_eq(kernel_of(&a), kernel_of(&b)));
+        // The programs differ in the scalar they pass, not in the kernel.
+        assert_ne!(scalars(&a), scalars(&b));
+        // A shared kernel keeps each program's own constant. The constant is the
+        // second external slot, and `eval` takes `None` for it.
+        let run = |p: &Program| {
+            let x = upload(&ctx, &[1.0, 2.0, 3.0, 4.0]);
+            let mut outs = p.eval(&ctx, &ctx.queue, vec![Some(x), None]).unwrap();
+            download(&ctx, &outs.pop().unwrap())
+        };
+        assert_eq!(run(&a), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(run(&b), [7.5, 15.0, 22.5, 30.0]);
+    }
+
+    #[test]
+    fn a_different_source_builds_a_second_kernel() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let build = |op: &str| {
+            let ops: Vec<Op> = vec![(op, vec![0, 1], F32, vec![4], vec![])];
+            program(&ctx, &[vec![4], vec![4]], vec![], ops, vec![2])
+        };
+        let add = build("add");
+        assert_eq!(cache_len(&ctx), 1);
+        let multiply = build("multiply");
+        assert_eq!(cache_len(&ctx), 2);
+        assert!(!Arc::ptr_eq(kernel_of(&add), kernel_of(&multiply)));
+        // The first source is in the cache again: a hit, not a third build.
+        let again = build("add");
+        assert_eq!(cache_len(&ctx), 2);
+        assert!(Arc::ptr_eq(kernel_of(&add), kernel_of(&again)));
+    }
+
+    #[test]
+    fn a_cache_hit_returns_the_cached_kernel() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        let ops: Vec<Op> = vec![("add", vec![0, 1], F32, vec![4], vec![])];
+        let p = program(&ctx, &[vec![4], vec![4]], vec![], ops, vec![2]);
+        // `cached` takes the lock, so the guard must end before the call.
+        let key = lock(&ctx.kernels).keys().next().unwrap().clone();
+        let before = Arc::strong_count(kernel_of(&p));
+        // The map and the program.
+        assert_eq!(before, 2);
+        let k = kernel::cached(&ctx, &key.0, &key.1, &key.2).unwrap();
+        assert!(Arc::ptr_eq(&k, kernel_of(&p)));
+        assert_eq!(cache_len(&ctx), 1);
+        assert_eq!(Arc::strong_count(&k), before + 1);
+        // A source that does not build adds nothing to the cache.
+        assert!(kernel::cached(&ctx, "garbage", "k", "").is_err());
+        assert_eq!(cache_len(&ctx), 1);
     }
 }

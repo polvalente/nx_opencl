@@ -2,24 +2,14 @@
 //! one builds on a real OpenCL device. The build test passes without a device:
 //! it skips when none opens.
 
-use super::test_support::{buf, instr, ints};
+use super::test_support::{buf, device, instr, ints};
 use super::test_support::{plan, starts_guarded};
 use super::types::{DType, Kind};
 use super::{generate_plan, Attr, Instr};
-use crate::device_ctx::DeviceCtx;
 use crate::kernel::CompiledKernel;
 
 const F32: DType = DType::new(Kind::F, 32);
 const C64: DType = DType::new(Kind::C, 64);
-
-/// The first device, or `None` when there is no OpenCL library or device.
-fn device() -> Option<DeviceCtx> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        DeviceCtx::new(None, 0).ok()
-    }))
-    .ok()
-    .flatten()
-}
 
 fn samples() -> Vec<Instr> {
     let window = ints(&[2, 2, 1, 1, 1, 1, 0, 0, 0, 0]);
