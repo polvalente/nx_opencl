@@ -55,7 +55,8 @@ defmodule NxCL.TestSupport.Compare do
       compare_containers(expected, actual, opts)
     rescue
       e in ExUnit.AssertionError ->
-        reraise %{e | message: e.message <> "\nseed: #{seed()}"}, __STACKTRACE__
+        reraise %{e | message: e.message <> "\nseed: #{seed()}\nargs: #{describe_args(args)}"},
+                __STACKTRACE__
     end
 
     if compiler == NxCL.Compiler and Keyword.get(opts, :backend, true) do
@@ -76,7 +77,12 @@ defmodule NxCL.TestSupport.Compare do
       compare_containers(expected, actual, opts)
     rescue
       e in ExUnit.AssertionError ->
-        reraise %{e | message: e.message <> "\npath: backend\nseed: #{seed()}"},
+        reraise %{
+                  e
+                  | message:
+                      e.message <>
+                        "\npath: backend\nseed: #{seed()}\nargs: #{describe_args(args)}"
+                },
                 __STACKTRACE__
     end
 
@@ -102,6 +108,14 @@ defmodule NxCL.TestSupport.Compare do
   @doc "The seed ExUnit runs with; generators derive their keys from it."
   @spec seed() :: non_neg_integer()
   def seed, do: ExUnit.configuration()[:seed] || 0
+
+  # Type and shape of each argument, so a failure in a CI log names the case.
+  defp describe_args(args), do: Enum.map_join(args, ", ", &describe_arg/1)
+
+  defp describe_arg(%Nx.Tensor{type: type, shape: shape}),
+    do: "#{Nx.Type.to_string(type)}#{inspect(Tuple.to_list(shape))}"
+
+  defp describe_arg(other), do: inspect(other, limit: 5, printable_limit: 40)
 
   defp reference(fun, args) do
     binary_args = Enum.map(args, &to_binary_backend/1)
