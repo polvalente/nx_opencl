@@ -9,6 +9,7 @@ defmodule NxCL.Devices do
   The registry must not crash alone: its table holds the only map from a context
   to its device, and the caches hold programs built for those contexts.
   The application supervisor restarts the caches with it.
+  A tensor made before a crash raises `ArgumentError` in eager ops and in `jit`.
 
   A context has a default queue and any number of extra queues (`new_queue/1`).
   A program runs on the queue `command_queue:` names, or the default. Queues of

@@ -1,3 +1,18 @@
+defmodule NxCL.Compiler.CompileCacheTest.Loops do
+  @moduledoc false
+  import Nx.Defn
+
+  # A loop bound read at run time makes the program a plan, not one kernel.
+  defn add_n_times(x, y, n) do
+    {_i, acc, _y, _n} =
+      while {i = 0, acc = x, y, n}, i < n do
+        {i + 1, acc + y, y, n}
+      end
+
+    acc
+  end
+end
+
 defmodule NxCL.Compiler.CompileCacheTest do
   @moduledoc """
   The closure cache, the structural cache, options, the device registry, queue
@@ -6,6 +21,9 @@ defmodule NxCL.Compiler.CompileCacheTest do
   use ExUnit.Case, async: false
 
   alias NxCL.Compiler.CompileCache
+  alias NxCL.Compiler.CompileCacheTest.Loops
+  alias NxCL.Compiler.Executor
+  alias NxCL.Compiler.Lower
   alias NxCL.Compiler.ProgramCache
   alias NxCL.Devices
   alias NxCL.Native
@@ -21,6 +39,21 @@ defmodule NxCL.Compiler.CompileCacheTest do
   defp with_env(module, value) do
     Application.put_env(:nx_opencl, module, value)
     on_exit(fn -> Application.delete_env(:nx_opencl, module) end)
+  end
+
+  @unknown_context "a tensor lives on an OpenCL context that NxCL.Devices does not know"
+
+  # Kills the registry and waits until it and both caches run again.
+  defp crash_devices!() do
+    pids = for mod <- [Devices, ProgramCache, CompileCache], do: Process.whereis(mod)
+    ref = Process.monitor(hd(pids))
+    Process.exit(hd(pids), :kill)
+    assert_receive {:DOWN, ^ref, :process, _pid, :killed}
+
+    TestSupport.wait_until(fn ->
+      new = for mod <- [Devices, ProgramCache, CompileCache], do: Process.whereis(mod)
+      Enum.all?(new, &is_pid/1) and Enum.zip(pids, new) |> Enum.all?(fn {a, b} -> a != b end)
+    end)
   end
 
   describe "closure cache" do
@@ -320,6 +353,82 @@ defmodule NxCL.Compiler.CompileCacheTest do
       assert_raise ArgumentError, ~r/context that NxCL.Devices does not know/, fn ->
         Nx.negate(old)
       end
+    end
+
+    # One crash serves every case: the supervisor gives up after more than three
+    # restarts in five seconds, and the two tests above already crash it.
+    test "jit rejects each tensor made before the crash and runs one made after" do
+      # An argument, one kernel.
+      arg = Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], backend: NxCL.Backend)
+      arg_fun = fn x -> Nx.multiply(Nx.add(x, 1), 3) end
+      assert Nx.to_flat_list(jit(arg_fun).(arg)) == [6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0]
+
+      # An argument, a plan: the loop bound is read at run time.
+      plan_arg = Nx.tensor(Enum.map(1..9, &(&1 * 1.0)), backend: NxCL.Backend)
+      step = Nx.broadcast(Nx.tensor(0.5), {9})
+      bound = Nx.tensor(3)
+      plan_fun = fn x, y, n -> Loops.add_n_times(x, y, n) end
+      assert Nx.to_flat_list(jit(plan_fun).(plan_arg, step, bound)) == Enum.map(1..9, &(&1 + 1.5))
+
+      # A function compiled before the crash keeps its captures on the old context.
+      held = Nx.tensor(Enum.map(1..11, &(&1 * 1.0)))
+
+      compiled =
+        Nx.Defn.compile(fn x -> Nx.add(x, held) end, [Nx.template({11}, :f32)],
+          compiler: NxCL.Compiler
+        )
+
+      ones = Nx.broadcast(Nx.tensor(1.0), {11})
+      assert Nx.to_flat_list(compiled.(ones)) == Enum.map(1..11, &(&1 + 1.0))
+
+      held_plan = Nx.tensor(Enum.map(1..13, &(&1 * 1.0)))
+
+      compiled_plan =
+        Nx.Defn.compile(
+          fn x, n -> Loops.add_n_times(x, held_plan, n) end,
+          [Nx.template({13}, :f32), Nx.template({}, :s32)],
+          compiler: NxCL.Compiler
+        )
+
+      zeros = Nx.broadcast(Nx.tensor(0.0), {13})
+      two = Nx.tensor(2)
+      assert Nx.to_flat_list(compiled_plan.(zeros, two)) == Enum.map(1..13, &(&1 * 2.0))
+
+      # A capture already on a context, as a program carries it after `jit` ran.
+      capture = Nx.tensor(Enum.map(1..15, &(&1 * 1.0)))
+      expr = Nx.Defn.debug_expr(fn x -> Nx.add(x, capture) end).(Nx.template({15}, :f32))
+      resident = Executor.with_resident_captures(Lower.lower(expr, 1))
+      assert [%Nx.Tensor{data: %NxCL.Backend{}}] = resident.captures
+
+      crash_devices!()
+
+      assert_raise ArgumentError, @unknown_context, fn -> jit(arg_fun).(arg) end
+
+      assert_raise ArgumentError, @unknown_context, fn ->
+        jit(plan_fun).(plan_arg, step, bound)
+      end
+
+      assert_raise ArgumentError, @unknown_context, fn -> compiled.(ones) end
+      assert_raise ArgumentError, @unknown_context, fn -> compiled_plan.(zeros, two) end
+
+      assert_raise ArgumentError, @unknown_context, fn ->
+        Executor.with_resident_captures(resident)
+      end
+
+      fresh = Nx.tensor(Enum.map(1..12, &(&1 * 1.0)), backend: NxCL.Backend)
+      fun = fn x -> Nx.subtract(Nx.multiply(x, 2), 1) end
+      assert Nx.to_flat_list(jit(fun).(fresh)) == Enum.map(1..12, &(&1 * 2.0 - 1.0))
+    end
+
+    test "jit uploads a tensor from another live device" do
+      other =
+        Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0],
+          backend: {NxCL.Backend, device: {0, 0}}
+        )
+
+      assert %{key: {0, 0}} = Devices.for_ctx(other.data.ctx)
+      fun = fn x -> Nx.add(Nx.multiply(x, 4), 1) end
+      assert Nx.to_flat_list(jit(fun).(other)) == Enum.map(1..14, &(&1 * 4.0 + 1.0))
     end
   end
 
