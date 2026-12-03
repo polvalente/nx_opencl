@@ -486,7 +486,7 @@ defmodule NxCL.Compiler.Evaluator do
   """
   @spec block(struct(), Nx.Container.t(), [Shared.tensor()], function()) :: Nx.Container.t()
   def block(struct, out, args, fun) do
-    case Block.decision(struct) do
+    case Block.decision(struct, args) do
       :native -> native_block(struct, out, args)
       :default -> with_device_default(device_opts(args), fn -> apply(fun, [struct | args]) end)
     end
@@ -505,6 +505,10 @@ defmodule NxCL.Compiler.Evaluator do
       {st, rx} = cast(st, x, out.type)
       push(st, Ops.cholesky(rx, out.type, out.shape))
     end)
+  end
+
+  defp native_block(%Nx.Block.LinAlg.LU{}, out, [x]) do
+    run(out, [x], fn st, [{rx, _}] -> Shared.lu(st, rx, out) end)
   end
 
   defp native_block(%{__struct__: mod, axis: axis, reverse: reverse}, out, [x]) do

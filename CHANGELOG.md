@@ -12,10 +12,13 @@ same programs and kernels.
 - Ops: elementwise, shape, reductions, scans, windows, sort, `dot`, `conv`,
   gather, take, indexed add and put, `cond`, `while`, `runtime_call`, `io_call`,
   Cholesky, triangular solve, FFT (also on `c64` and `c128`) and the `Nx.Block` ops.
-- `qr`, `eigh`, `svd` and `lu` lower through their default implementation and run
-  on the device. They are slow (about 2 s for a 64 x 64 `svd`). A block whose
-  default cannot lower raises. Only `runtime_call` and `io_call` call back into
-  the host.
+- `lu` of `f32` and integer input is one kernel per matrix. At 64 x 64 it takes
+  about 2.7 ms (was 270 ms) on an Apple M4 Max. Each matrix runs on one
+  work-group, so one large matrix uses one GPU core. `qr`, `eigh`, `svd`, and `lu`
+  of other types lower through their default implementation and run on the
+  device. `eigh` and `svd` run 60,000 to 70,000 kernel launches per call: a
+  64 x 64 `eigh` takes about 1.6 s and `svd` about 1.9 s. A block whose default
+  cannot lower raises. Only `runtime_call` and `io_call` call back into the host.
 - `NxCL.Backend` runs no op on the CPU. An op with no lowering raises
   `ArgumentError`.
 - `Nx.to_binary/2` on a vectorized `NxCL.Backend` tensor returns every element.

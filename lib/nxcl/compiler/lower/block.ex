@@ -22,7 +22,7 @@ defmodule NxCL.Compiler.Lower.Block do
     Nx.Block.LinAlg.QR => :default,
     Nx.Block.LinAlg.Eigh => :default,
     Nx.Block.LinAlg.SVD => :default,
-    Nx.Block.LinAlg.LU => :default,
+    Nx.Block.LinAlg.LU => :native,
     Nx.Block.LinAlg.Determinant => :default,
     Nx.Block.AllClose => :default,
     Nx.Block.Take => :default,
@@ -39,12 +39,27 @@ defmodule NxCL.Compiler.Lower.Block do
   def decision(%{__struct__: mod}), do: Map.get(@decisions, mod, :default)
 
   @doc """
+  The decision for a block struct and its arguments. `lu` is native for `f32` and
+  integer input; `f64`, `f16`, `bf16` and complex input lower through the
+  default, which computes in that type. An `lu` block with any other arguments
+  lowers through the default too.
+  """
+  @spec decision(struct(), [Shared.tensor()]) :: :native | :default
+  def decision(%Nx.Block.LinAlg.LU{}, [%T{type: type}]) do
+    if type == {:f, 32} or elem(type, 0) in [:s, :u], do: :native, else: :default
+  end
+
+  def decision(%Nx.Block.LinAlg.LU{}, _args), do: :default
+
+  def decision(struct, _args), do: decision(struct)
+
+  @doc """
   Lowers a block node that has no native clause. `expand` lowers one graph node.
   """
   @spec lower(Lower.state(), Shared.tensor(), (Shared.tensor(), Lower.state() -> Lower.state())) ::
           Lower.state()
   def lower(state, %T{data: %Nx.Defn.Expr{args: [struct, args, default, _fun]}} = node, expand) do
-    case decision(struct) do
+    case decision(struct, args) do
       :default ->
         inline(state, node, {args, default}, expand)
 

@@ -10,6 +10,7 @@ use crate::kernel::CompiledKernel;
 
 const F32: DType = DType::new(Kind::F, 32);
 const C64: DType = DType::new(Kind::C, 64);
+const S32: DType = DType::new(Kind::S, 32);
 
 fn samples() -> Vec<Instr> {
     let window = ints(&[2, 2, 1, 1, 1, 1, 0, 0, 0, 0]);
@@ -73,6 +74,14 @@ fn samples() -> Vec<Instr> {
         ),
         instr("fft", vec![buf(C64, &[64])], C64, &[64], ints(&[0])),
         instr("fft", vec![buf(C64, &[30])], C64, &[30], ints(&[0])),
+        instr(
+            "lu",
+            vec![buf(F32, &[2, 40, 40])],
+            F32,
+            &[2, 3, 40, 40],
+            vec![],
+        ),
+        instr("lu", vec![buf(S32, &[3, 3])], F32, &[3, 3, 3], vec![]),
     ]
 }
 
@@ -101,6 +110,33 @@ fn per_item_and_per_group_kernels_start_with_their_guard() {
     {
         for pass in &plan(i).passes {
             assert!(starts_guarded(&pass.source), "{} / {}", i.op, pass.entry);
+        }
+    }
+}
+
+/// The device may allow a kernel fewer items per group than the device limit
+/// (registers, local memory). A launch above it fails, and nothing else checks.
+#[test]
+fn factor_kernels_allow_the_group_size_they_launch_with() {
+    let Some(ctx) = device() else {
+        eprintln!("no OpenCL device: skipped");
+        return;
+    };
+    for i in samples().iter().filter(|i| i.op == "lu") {
+        let plan = generate_plan(i, &ctx.caps, &ctx.limits).unwrap();
+        for pass in &plan.passes {
+            let kernel =
+                CompiledKernel::compile(&ctx, &pass.source, &pass.entry, &pass.build_options)
+                    .unwrap();
+            let allowed = kernel.kernel.get_work_group_size(ctx.device.id()).unwrap();
+            assert!(
+                allowed >= pass.local[0],
+                "{} on {:?}: the kernel allows {} items, the launch uses {}",
+                pass.entry,
+                i.operands[0].shape,
+                allowed,
+                pass.local[0]
+            );
         }
     }
 }

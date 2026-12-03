@@ -425,6 +425,195 @@ defmodule NxCL.LinalgTest do
     end
   end
 
+  # `lu` on `f32` and integers is one device kernel. Where the BinaryBackend is too
+  # slow, the default expression (`Nx.LinAlg.LU.lu/1`, a loop of small kernels), run on
+  # the device, is the oracle. The kernel turns off multiply-add fusion, so `w -= l * u`
+  # rounds twice, as in the default. Division in the kernel is not correctly rounded, so a
+  # near-tie in the pivot column can still pick another row on some input. The rows that
+  # compare P exactly use fixed seeds: a failure repeats, and a pivot tie stays a tie.
+  describe "lu" do
+    defp lu_input(shape, seed) do
+      Gen.random(shape, {:f, 32}, seed: seed)
+    end
+
+    # The largest error of each identity of a factorization, computed on the device.
+    defp lu_errors(a, p, l, u) do
+      fun = fn a, p, l, u ->
+        rank = Nx.rank(a)
+        batch = Enum.to_list(0..(rank - 3)//1)
+        mm = fn x, y -> Nx.dot(x, [rank - 1], batch, y, [rank - 2], batch) end
+        axes = batch ++ [rank - 1, rank - 2]
+        r = Nx.iota(Nx.shape(a), axis: rank - 2)
+        c = Nx.iota(Nx.shape(a), axis: rank - 1)
+        eye = r |> Nx.equal(c) |> Nx.as_type(:f32)
+        biggest = fn t -> t |> Nx.abs() |> Nx.reduce_max() end
+
+        %{
+          residual: biggest.(Nx.subtract(mm.(mm.(p, l), u), a)),
+          p_binary: biggest.(Nx.multiply(p, Nx.subtract(p, 1))),
+          p_orthogonal: biggest.(Nx.subtract(mm.(Nx.transpose(p, axes: axes), p), eye)),
+          l_shape: biggest.(Nx.subtract(Nx.multiply(l, Nx.less_equal(r, c)), eye)),
+          u_shape: biggest.(Nx.multiply(u, Nx.greater(r, c)))
+        }
+      end
+
+      Nx.Defn.jit(fun, compiler: NxCL.Compiler).(a, p, l, u)
+      |> Map.new(fn {key, t} -> {key, Nx.to_number(t)} end)
+    end
+
+    defp max_diff(x, y), do: x |> Nx.subtract(y) |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number()
+
+    defp assert_lu_matches_default(shape, seed) do
+      a = lu_input(shape, seed) |> Nx.backend_copy(NxCL.Backend)
+      {p, l, u} = native = Nx.Defn.jit(&Nx.LinAlg.lu/1, compiler: NxCL.Compiler).(a)
+      {op, ol, ou} = Nx.Defn.jit(&Nx.LinAlg.LU.lu/1, compiler: NxCL.Compiler).(a)
+
+      assert {p.type, l.type, u.type} == {{:f, 32}, {:f, 32}, {:f, 32}}
+      assert {p.shape, l.shape, u.shape} == {shape, shape, shape}
+
+      # The backend path runs the same kernel.
+      {ep, el, eu} =
+        Nx.with_default_backend(NxCL.Backend, fn ->
+          Nx.Defn.jit(&Nx.LinAlg.lu/1, compiler: Nx.Defn.Evaluator).(a)
+        end)
+
+      assert max_diff(ep, p) == 0.0
+      assert max_diff(el, l) == 0.0
+      assert max_diff(eu, u) == 0.0
+
+      max_a = max(1.0, a |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number())
+      tol = 1.0e-5 * max_a
+      ours = lu_errors(a, p, l, u)
+      theirs = lu_errors(a, op, ol, ou)
+
+      for {key, err} <- ours do
+        assert err <= tol + Map.fetch!(theirs, key),
+               "lu #{inspect(shape)}: #{key}: error #{err}, default #{Map.fetch!(theirs, key)}, tolerance #{tol}"
+      end
+
+      assert max_diff(p, op) == 0.0, "lu #{inspect(shape)}: P differs from the default's"
+
+      # Division in the kernel is not correctly rounded, so the factors can differ from
+      # the default's in the last bits. On the checked inputs the differences in `l` and
+      # `u` are 0. `u` grows with the input, to about 120 at 257 x 257, so its bound
+      # scales with its largest entry. `l` stays within 1, and its error grows with n.
+      n = shape |> Tuple.to_list() |> List.last()
+      max_u = max(1.0, ou |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number())
+
+      for {name, x, y, bound} <- [
+            {"L", l, ol, 1.2e-5 * max(1.0, n / 128)},
+            {"U", u, ou, 1.0e-5 * max_u}
+          ] do
+        assert max_diff(x, y) <= bound,
+               "lu #{inspect(shape)}: #{name} differs from the default's by more than #{bound}"
+      end
+
+      native
+    end
+
+    test "at 64 x 64 satisfies the factor checks" do
+      assert_factors(:lu, &Nx.LinAlg.lu/1, lu_input({64, 64}, 2364))
+    end
+
+    test "at 128 x 128 matches the default on the device" do
+      assert_lu_matches_default({128, 128}, 23128)
+    end
+
+    # The group is 256 wide, so the loops over rows and columns take a second pass.
+    test "at 257 x 257 matches the default on the device" do
+      assert_lu_matches_default({257, 257}, 23257)
+    end
+
+    test "batched matches the default on the device" do
+      assert_lu_matches_default({3, 70, 70}, 23370)
+      assert_lu_matches_default({2, 2, 33, 33}, 23233)
+    end
+
+    test "of a zero matrix and a 1 x 1 matrix matches" do
+      assert_same(&Nx.LinAlg.lu/1, [Nx.broadcast(Nx.tensor(0.0), {4, 4})])
+      assert_same(&Nx.LinAlg.lu/1, [Nx.tensor([[0.0, 1.0], [0.0, 2.0]])])
+      assert_same(&Nx.LinAlg.lu/1, [Nx.tensor([[5.0]])])
+    end
+
+    # Nx rejects a batch of size 0 (`{0, 4, 4}` fails shape validation at the tensor
+    # itself), so there is no empty batch to test.
+
+    test "of a 1 x 1 matrix keeps the value and gives p = 1" do
+      for v <- [5.0, -3.5, 0.0] do
+        a = Nx.tensor([[v]])
+        {p, l, u} = Nx.Defn.jit(&Nx.LinAlg.lu/1, compiler: NxCL.Compiler).(a)
+
+        assert {p.shape, l.shape, u.shape} == {{1, 1}, {1, 1}, {1, 1}}
+        assert Nx.to_flat_list(p) == [1.0]
+        assert Nx.to_flat_list(l) == [1.0]
+        assert Nx.to_flat_list(u) == [v]
+        assert_same(&Nx.LinAlg.lu/1, [a])
+      end
+
+      assert_same(&Nx.LinAlg.lu/1, [Nx.tensor([[[2.0]], [[-4.0]]])])
+    end
+
+    # Whole numbers in a batch: `p` takes the input type, `l` and `u` are `f32`, and
+    # `P L U` rebuilds the input.
+    for type <- [{:s, 32}, {:u, 8}] do
+      test "of a batch of #{Nx.Type.to_string(type)} matrices keeps the type and rebuilds the input" do
+        type = unquote(Macro.escape(type))
+
+        a =
+          Gen.random({2, 5, 5}, {:f, 32}, seed: NxCL.TestSupport.Compare.seed() + 47)
+          |> Nx.multiply(9)
+          |> Nx.round()
+          |> Nx.abs()
+          |> Nx.as_type(type)
+          |> Nx.backend_copy(NxCL.Backend)
+
+        {p, l, u} = Nx.Defn.jit(&Nx.LinAlg.lu/1, compiler: NxCL.Compiler).(a)
+
+        assert {p.type, l.type, u.type} == {type, {:f, 32}, {:f, 32}}
+        assert {p.shape, l.shape, u.shape} == {{2, 5, 5}, {2, 5, 5}, {2, 5, 5}}
+
+        a32 = Nx.as_type(a, :f32)
+        tol = 1.0e-5 * max(1.0, a32 |> Nx.abs() |> Nx.reduce_max() |> Nx.to_number())
+
+        for {key, err} <- lu_errors(a32, Nx.as_type(p, :f32), l, u) do
+          assert err <= tol, "#{key}: error #{err}, tolerance #{tol}"
+        end
+
+        # Small integers tie often, and division in the kernel is not correctly rounded,
+        # so a near-tie can pick another row than the reference does. This check does not
+        # depend on the pivot.
+        assert_factors(:lu, &Nx.LinAlg.lu/1, a)
+      end
+    end
+
+    # The default takes a NaN as the largest value (the last one wins), so the pivots
+    # match. Division in the kernel is not correctly rounded, so the values can differ
+    # in the last bits.
+    test "with NaN and infinity matches the default" do
+      nan = :nan
+      inf = :infinity
+      all_nan = Nx.broadcast(Nx.tensor(nan), {3, 3})
+      all_inf = Nx.broadcast(Nx.tensor(inf), {3, 3})
+
+      for a <- [
+            Nx.tensor([[nan, 1.0, 2.0], [nan, 3.0, 4.0], [nan, 5.0, 7.0]]),
+            Nx.tensor([[1.0, 1.0, 2.0], [nan, 3.0, 4.0], [4.0, 5.0, 7.0]]),
+            Nx.tensor([[1.0, 2.0, 2.0], [3.0, nan, 4.0], [4.0, 5.0, 7.0]]),
+            Nx.tensor([[1.0, 1.0, 2.0], [inf, 3.0, 4.0], [4.0, 5.0, 7.0]]),
+            Nx.tensor([[nan]]),
+            all_nan,
+            all_inf
+          ] do
+        assert_same(&Nx.LinAlg.lu/1, [a])
+      end
+    end
+
+    test "with a NaN in a batch matches" do
+      x = lu_input({2, 40, 40}, 2340) |> Nx.put_slice([0, 3, 3], Nx.tensor([[[:nan]]]))
+      assert_same(&Nx.LinAlg.lu/1, [x])
+    end
+  end
+
   describe "all_close" do
     for type <- @types do
       # `all_close` of two integer tensors widens to `f64` before `abs`, so it needs `fp64`.

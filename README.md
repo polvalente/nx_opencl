@@ -115,9 +115,17 @@ Both paths run Nx ops through one set of generated kernels.
 - **Indexing:** `gather`, `take`, `take_along_axis`, `indexed_add`, `indexed_put`.
 - **Control flow:** nested `cond` and `while`.
 - **Linear algebra and FFT:** Cholesky, triangular solve, determinant, `solve`,
-  `qr`, `eigh`, `svd`, `lu`, `fft` and `ifft`. `qr`, `eigh`, `svd` and `lu` lower
-  through Nx's default implementation. They run on the device but are slow (about
-  2 s for a 64 x 64 `svd`). Signs and order can differ from `Nx.BinaryBackend`.
+  `qr`, `eigh`, `svd`, `lu`, `fft` and `ifft`. `lu` of `f32` and integer input is
+  one kernel per matrix. At 64 x 64 it takes about 2.7 ms (was 270 ms). Each
+  matrix runs on one work-group, so one large matrix uses one GPU core: a
+  1024 x 1024 `lu` takes about 230 ms. `qr`, `eigh`, `svd`, and `lu` of other
+  types lower through Nx's default implementation. `eigh` and `svd` run 60,000 to
+  70,000 kernel launches per call: a 64 x 64 `eigh` takes about 1.6 s and `svd`
+  about 1.9 s. The `svd` error (`U S V^H` against the input) is about 2e-4 at
+  n = 64 in `f32`, the same as the default on `Nx.BinaryBackend`. It comes from
+  the stopping tolerance of the algorithm, not from `f32` rounding. Times are from an Apple M4 Max.
+  Signs and order can differ from `Nx.BinaryBackend`. The `lu` kernel can pick
+  another pivot when two rows tie within rounding.
 - **Host callbacks:** `Nx.runtime_call/4` and `Nx.io_call/2` read back the tensors
   the callback takes, run it on the host and upload the result.
 

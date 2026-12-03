@@ -190,6 +190,46 @@ defmodule NxCL.Compiler.Lower.Shared do
   def node_ref(_node, refs), do: hd(refs)
 
   @doc """
+  Pushes a native `lu` of `ref` and splits its packed `f32` result into the refs
+  of `p`, `l` and `u`. `out` is the `{p, l, u}` result template; `p` has the type
+  of the input, so an integer input casts it back from `f32`. Both Nx's lowering
+  and the eager backend call this.
+  """
+  @spec lu(builder(), Instruction.ref(), {tensor(), tensor(), tensor()}) ::
+          {builder(), [Instruction.ref()]}
+  def lu(state, ref, {%T{shape: shape, type: p_type}, _l, _u}) do
+    rank = tuple_size(shape)
+    axis = rank - 2
+    packed = Tuple.insert_at(shape, axis, 3)
+    {state, packed_ref} = push(state, Ops.lu(ref, {:f, 32}, packed))
+    {state, zero} = put_const(state, 0, {:s, 64})
+    {state, one} = put_const(state, 1, {:s, 64})
+    {state, two} = put_const(state, 2, {:s, 64})
+
+    part_shape = put_elem(packed, axis, 1)
+    lengths = Tuple.to_list(part_shape)
+    strides = List.duplicate(1, rank + 1)
+
+    {[rp, rl, ru], state} =
+      Enum.map_reduce([zero, one, two], state, fn start, state ->
+        starts = List.replace_at(List.duplicate(zero, rank + 1), axis, start)
+
+        {state, part} =
+          push(state, Ops.slice(packed_ref, starts, {:f, 32}, part_shape, lengths, strides))
+
+        {state, flat} = push(state, Ops.alias_op(:reshape, part, {:f, 32}, shape))
+        {flat, state}
+      end)
+
+    if p_type == {:f, 32} do
+      {state, [rp, rl, ru]}
+    else
+      {state, rp} = push(state, Ops.as_type(rp, p_type, shape))
+      {state, [rp, rl, ru]}
+    end
+  end
+
+  @doc """
   Crops or zero-pads `axis` of `ref` to the length of `out` on that axis.
   """
   @spec fit_axis(

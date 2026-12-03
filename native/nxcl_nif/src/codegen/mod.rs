@@ -5,6 +5,7 @@
 pub mod complex;
 pub mod conv;
 pub mod elementwise;
+pub mod factor;
 pub mod fft;
 pub mod gemm;
 pub mod index;
@@ -283,7 +284,7 @@ pub fn is_fft(op: &str) -> bool {
     fft::handles(op)
 }
 
-/// `triangular_solve` and `cholesky`.
+/// `triangular_solve`, `cholesky` and `lu`.
 pub fn is_linalg(op: &str) -> bool {
     linalg::handles(op)
 }

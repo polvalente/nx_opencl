@@ -20,7 +20,7 @@ use super::movement::{pragmas, Kernel};
 use super::types::{bf16_helpers, load_as, math_of, store_as, TypeInfo};
 use super::{checked_product, expect_operands, Attr, Caps, Instr, Limits, Plan};
 
-const OPS: [&str; 2] = ["triangular_solve", "cholesky"];
+const OPS: [&str; 3] = ["triangular_solve", "cholesky", "lu"];
 
 pub fn handles(op: &str) -> bool {
     OPS.contains(&op)
@@ -131,7 +131,7 @@ fn check_operands(instr: &Instr, n: usize) -> Result<(), String> {
 }
 
 /// Leading batch size and the matrix order of a stack of square matrices.
-fn square_batch(op: &str, shape: &[usize]) -> Result<(usize, usize), String> {
+pub(super) fn square_batch(op: &str, shape: &[usize]) -> Result<(usize, usize), String> {
     match shape {
         [batch @ .., n, m] if n == m => Ok((checked_product("the matrix batch", batch)?, *n)),
         _ => Err(format!(
@@ -340,6 +340,7 @@ pub fn generate(instr: &Instr, caps: &Caps, limits: &Limits) -> Result<Plan, Str
     match instr.op.as_str() {
         "triangular_solve" => triangular_solve(instr, caps),
         "cholesky" => cholesky(instr, caps, limits),
+        "lu" => super::factor::lu(instr, limits),
         other => Err(format!("no linalg codegen for op {}", other)),
     }
 }

@@ -76,9 +76,27 @@ defmodule NxCL.BlockTest do
              "bad decision for #{inspect(mod)}: #{inspect(decision)}"
     end
 
-    for mod <- [Nx.Block.LinAlg.QR, Nx.Block.LinAlg.Eigh, Nx.Block.LinAlg.SVD, Nx.Block.LinAlg.LU] do
+    for mod <- [Nx.Block.LinAlg.QR, Nx.Block.LinAlg.Eigh, Nx.Block.LinAlg.SVD] do
       assert Block.decision(struct(mod)) == :default
     end
+
+    assert Block.decision(struct(Nx.Block.LinAlg.LU)) == :native
+  end
+
+  test "the decision for lu follows the input type" do
+    lu = %Nx.Block.LinAlg.LU{}
+
+    for type <- [{:f, 32}, {:s, 8}, {:s, 32}, {:s, 64}, {:u, 8}, {:u, 32}, {:u, 64}] do
+      assert Block.decision(lu, [Nx.iota({2, 2}, type: type)]) == :native, inspect(type)
+    end
+
+    for type <- [{:f, 64}, {:f, 16}, {:bf, 16}, {:c, 64}, {:c, 128}] do
+      assert Block.decision(lu, [Nx.iota({2, 2}, type: type)]) == :default, inspect(type)
+    end
+
+    # Other structs ignore the arguments.
+    assert Block.decision(%Nx.Block.LinAlg.Cholesky{}, [Nx.iota({2, 2}, type: :f64)]) == :native
+    assert Block.decision(%Nx.Block.LinAlg.Eigh{}, [Nx.iota({2, 2})]) == :default
   end
 
   test "every struct has a case, and every case lowers" do
@@ -107,7 +125,8 @@ defmodule NxCL.BlockTest do
       Nx.Block.CumulativeProduct => :cumulative_product,
       Nx.Block.CumulativeMin => :cumulative_min,
       Nx.Block.CumulativeMax => :cumulative_max,
-      Nx.Block.LinAlg.Cholesky => :cholesky
+      Nx.Block.LinAlg.Cholesky => :cholesky,
+      Nx.Block.LinAlg.LU => [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape]
     }
 
     assert Enum.sort(Map.keys(native)) ==
@@ -117,7 +136,94 @@ defmodule NxCL.BlockTest do
 
     for {mod, op} <- native do
       {fun, args} = Map.fetch!(cases(), mod)
-      assert ops(lower(fun, args)) == [op], inspect(mod)
+      assert ops(lower(fun, args)) == List.wrap(op), inspect(mod)
+    end
+  end
+
+  describe "lu" do
+    defp lu_program(type, shape) do
+      lower(&Nx.LinAlg.lu/1, [Nx.iota(shape, type: type)])
+    end
+
+    test "is one kernel, three slices and three reshapes, with the factors in the slices" do
+      program = lu_program(:f32, {2, 5, 5})
+      assert ops(program) == [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape]
+
+      [lu | rest] = program.instructions
+      assert {lu.out_type, lu.out_shape, lu.operands} == {{:f, 32}, {2, 3, 5, 5}, [{:input, 0}]}
+
+      slices = Enum.filter(rest, &(&1.op == :slice))
+
+      assert Enum.all?(
+               slices,
+               &(&1.out_shape == {2, 1, 5, 5} and &1.operands |> hd() == {:result, 0})
+             )
+
+      # The constant starts are 0 on every axis but the third from the end.
+      starts =
+        for s <- slices do
+          for ref <- tl(s.operands), do: elem(Enum.at(program.constants, elem(ref, 1)), 0)
+        end
+
+      assert starts == [[0, 0, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0]]
+
+      reshapes = Enum.filter(rest, &(&1.op == :reshape))
+      assert Enum.all?(reshapes, &(&1.out_shape == {2, 5, 5} and &1.out_type == {:f, 32}))
+      assert program.outputs |> List.flatten() |> length() == 3
+    end
+
+    test "casts only p back for an integer input" do
+      program = lu_program(:s32, {4, 4})
+
+      assert ops(program) ==
+               [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape, :as_type]
+
+      assert %{op: :as_type, out_type: {:s, 32}, out_shape: {4, 4}} =
+               List.last(program.instructions)
+
+      # `l` and `u` come out as `f32` and stay so.
+      types = for i <- program.instructions, i.op == :reshape, do: i.out_type
+      assert types == [{:f, 32}, {:f, 32}, {:f, 32}]
+    end
+
+    test "has no loop for f32 and integer input, and keeps the default for the others" do
+      for type <- [:f32, :s32, :u8] do
+        refute :while in ops(lu_program(type, {3, 3})), inspect(type)
+        assert :lu in ops(lu_program(type, {3, 3})), inspect(type)
+      end
+
+      for type <- [:f64, :c64, :bf16, :f16] do
+        program = lu_program(type, {3, 3})
+        assert :while in ops(program), inspect(type)
+        refute :lu in ops(program), inspect(type)
+      end
+    end
+
+    # The kernel takes one matrix; any other argument list keeps the default.
+    test "with arguments other than one tensor lowers its default" do
+      lu = %Nx.Block.LinAlg.LU{}
+      a = Nx.iota({3, 3}, type: :f32)
+
+      assert Block.decision(lu, []) == :default
+      assert Block.decision(lu, [a, a]) == :default
+
+      fun = fn x, y ->
+        Nx.block(lu, [x, y], x, fn _struct, p, q -> Nx.add(p, q) end)
+      end
+
+      program = lower(fun, [a, a])
+      assert ops(program) == [:add]
+      assert program.host_calls == []
+    end
+
+    test "lowers each batch rank to one kernel" do
+      for shape <- [{3, 3}, {2, 3, 3}, {2, 2, 4, 4}] do
+        program = lu_program(:f32, shape)
+        assert Enum.count(ops(program), &(&1 == :lu)) == 1, inspect(shape)
+        [lu | _] = program.instructions
+        rank = tuple_size(shape)
+        assert lu.out_shape == Tuple.insert_at(shape, rank - 2, 3)
+      end
     end
   end
 
