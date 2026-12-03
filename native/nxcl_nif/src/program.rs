@@ -971,6 +971,8 @@ mod tests {
             // The read waits for the queue, so no command still holds the output.
             last = download(ctx, &out);
             lock(&ctx.queue).finish().unwrap();
+            // Seen on Apple only: a driver may hold a reference while the buffer
+            // is bound as a kernel argument, so this count can read 2 elsewhere.
             assert_eq!(out.buffer.reference_count().unwrap(), 1);
             drop(out);
             assert!(gone(&out_weak), "the output outlived its last handle");
@@ -982,12 +984,14 @@ mod tests {
     }
 
     #[test]
-    fn launch_and_alias_release_every_buffer() {
+    fn a_launch_and_an_alias_return_buffers_they_release() {
         let Some(ctx) = device() else {
             eprintln!("no OpenCL device: skipped");
             return;
         };
-        // add launches a kernel; reshape shares its output buffer.
+        // add launches a kernel; reshape shares its output buffer. The checks
+        // cover the inputs and the output that cross `eval`, not the buffers
+        // inside it.
         let ops: Vec<Op> = vec![
             ("add", vec![0, 1], F32, vec![4], vec![]),
             ("reshape", vec![2], F32, vec![2, 2], vec![]),
@@ -1001,11 +1005,14 @@ mod tests {
     }
 
     #[test]
-    fn scratch_passes_release_every_buffer() {
+    fn a_multi_pass_program_returns_buffers_it_releases() {
         let Some(ctx) = device() else {
             eprintln!("no OpenCL device: skipped");
             return;
         };
+        // The plan assertions show the sum uses scratch buffers over several
+        // passes. The checks cover the input and the output that cross `eval`;
+        // the scratch buffers die inside it and no check sees them.
         let ops: Vec<Op> = vec![("sum", vec![0], F32, vec![2], ints(&[1]))];
         let p = program(&ctx, &[vec![2, 100_000]], vec![], ops, vec![1]);
         match &p.steps[0] {
@@ -1253,6 +1260,44 @@ mod tests {
         let again = build("add");
         assert_eq!(cache_len(&ctx), 2);
         assert!(Arc::ptr_eq(kernel_of(&add), kernel_of(&again)));
+    }
+
+    #[test]
+    fn different_build_options_build_a_second_kernel() {
+        let Some(ctx) = device() else {
+            eprintln!("no OpenCL device: skipped");
+            return;
+        };
+        // The source does not build without `VAL`, so each build option string
+        // makes a different kernel, not a second copy of one.
+        let source = "__kernel void k(__global int *o) { o[0] = VAL; }";
+        let one = kernel::cached(&ctx, source, "k", "-DVAL=1").unwrap();
+        assert_eq!(cache_len(&ctx), 1);
+        let two = kernel::cached(&ctx, source, "k", "-DVAL=2").unwrap();
+        assert_eq!(cache_len(&ctx), 2, "the options did not change the key");
+        assert!(!Arc::ptr_eq(&one, &two));
+        // The first options are in the cache again: a hit, not a third build.
+        let again = kernel::cached(&ctx, source, "k", "-DVAL=1").unwrap();
+        assert_eq!(cache_len(&ctx), 2);
+        assert!(Arc::ptr_eq(&one, &again));
+        // Each kernel returns the value its options set.
+        let run = |k: &CompiledKernel| {
+            let out = DeviceBuffer::create(&ctx, 4).unwrap();
+            let _launch = lock(&k.launch);
+            let mut exec = ExecuteKernel::new(&k.kernel);
+            // SAFETY: the kernel declares one `__global int *` parameter, set
+            // here to a live 4-byte buffer. The read below waits for the run.
+            unsafe {
+                exec.set_arg(&out.buffer.get())
+                    .set_global_work_size(1)
+                    .enqueue_nd_range(&lock(&ctx.queue))
+                    .unwrap();
+            }
+            let bytes = out.read(&ctx, 4).unwrap();
+            i32::from_ne_bytes(bytes.try_into().unwrap())
+        };
+        assert_eq!(run(&one), 1);
+        assert_eq!(run(&two), 2);
     }
 
     #[test]

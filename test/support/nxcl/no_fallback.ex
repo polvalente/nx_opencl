@@ -52,6 +52,9 @@ defmodule NxCL.TestSupport.NoFallback do
   `default: backend` sets another default backend. Use `NxCL.Backend` to run eager
   ops: that is the code under test, so this backend cannot be the default there, and
   the trace of calls into `Nx.BinaryBackend` is the only check.
+
+  The trace covers the calling process only: a call from a process that `fun`
+  spawns is not seen.
   """
   @spec guard((-> result), keyword()) :: result when result: var
   def guard(fun, opts \\ []) do

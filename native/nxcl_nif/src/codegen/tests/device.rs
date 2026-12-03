@@ -2,7 +2,7 @@
 //! one builds on a real OpenCL device. The build test passes without a device:
 //! it skips when none opens.
 
-use super::test_support::{buf, device, instr, ints};
+use super::test_support::{buf, device, gemm, instr, ints};
 use super::test_support::{plan, starts_guarded};
 use super::types::{DType, Kind};
 use super::{generate_plan, Attr, Instr};
@@ -13,16 +13,9 @@ const C64: DType = DType::new(Kind::C, 64);
 
 fn samples() -> Vec<Instr> {
     let window = ints(&[2, 2, 1, 1, 1, 1, 0, 0, 0, 0]);
-    let gemm = |m, n, k| {
-        let attrs = [1, m, n, k].iter().map(|&v| Attr::Int(v as i64)).collect();
-        instr(
-            "batched_gemm",
-            vec![buf(F32, &[1, m, k]), buf(F32, &[1, k, n])],
-            F32,
-            &[1, m, n],
-            attrs,
-        )
-    };
+    // Attributes as `conv` reads them: the spatial rank, strides, padding as
+    // low and high per axis, kernel and input dilation, then feature and batch groups.
+    let conv = ints(&[2, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
     vec![
         instr(
             "add",
@@ -69,8 +62,15 @@ fn samples() -> Vec<Instr> {
             vec![Attr::Int(1), Attr::Atom("asc".to_string())],
         ),
         instr("window_sum", vec![buf(F32, &[6, 8])], F32, &[5, 7], window),
-        gemm(37, 41, 29),
-        gemm(1, 33, 20),
+        gemm(F32, 1, 37, 41, 29),
+        gemm(F32, 1, 1, 33, 20),
+        instr(
+            "conv",
+            vec![buf(F32, &[2, 3, 5, 6]), buf(F32, &[4, 3, 3, 2])],
+            F32,
+            &[4, 2, 3, 5],
+            conv,
+        ),
         instr("fft", vec![buf(C64, &[64])], C64, &[64], ints(&[0])),
         instr("fft", vec![buf(C64, &[30])], C64, &[30], ints(&[0])),
     ]
@@ -97,7 +97,7 @@ fn per_item_and_per_group_kernels_start_with_their_guard() {
     // The tiled GEMM, `conv` and the FFT passes write their own guards or need none.
     for i in samples()
         .iter()
-        .filter(|i| !matches!(i.op.as_str(), "batched_gemm" | "fft"))
+        .filter(|i| !matches!(i.op.as_str(), "batched_gemm" | "conv" | "fft"))
     {
         for pass in &plan(i).passes {
             assert!(starts_guarded(&pass.source), "{} / {}", i.op, pass.entry);

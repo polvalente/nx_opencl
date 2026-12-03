@@ -183,7 +183,7 @@ defmodule NxCL.NoFallbackTest do
     end
   end
 
-  describe "guard/1" do
+  describe "guard/2" do
     test "an intermediate built on the default backend raises" do
       assert_raise NoFallback.Fallback, ~r/iota/, fn ->
         NoFallback.guard(fn -> Nx.iota({3}) end)

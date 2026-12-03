@@ -1,4 +1,4 @@
-use super::super::test_support::{buf, ints, plan};
+use super::super::test_support::{self, buf, ints, plan};
 use super::super::types::Kind as K;
 use super::*;
 
@@ -19,13 +19,7 @@ fn instr(
     out_shape: &[usize],
     attrs: Vec<Attr>,
 ) -> Instr {
-    Instr {
-        op: op.to_string(),
-        operands: vec![buf(input, shape)],
-        out,
-        out_shape: out_shape.to_vec(),
-        attrs,
-    }
+    test_support::instr(op, vec![buf(input, shape)], out, out_shape, attrs)
 }
 
 fn sources(p: &Plan) -> Vec<&str> {
