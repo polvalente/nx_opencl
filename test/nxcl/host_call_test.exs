@@ -339,6 +339,10 @@ defmodule NxCL.HostCallTest do
       assert stats.callback_input_bytes == 16
       # A side-effect call returns its input buffer; nothing is uploaded.
       assert stats.callback_outputs == 0
+      # The host read the same tensors, as the trace of `buffer_read/2` saw it.
+      assert stats.host_reads == stats.callback_inputs
+      assert stats.host_read_bytes == stats.callback_input_bytes
+      assert {stats.host_reads, stats.host_read_bytes} == {1, 16}
     end
 
     test "a runtime_call takes and returns only its own tensors" do
@@ -355,6 +359,8 @@ defmodule NxCL.HostCallTest do
 
       assert %{host_calls: 1, callback_inputs: 1, callback_input_bytes: 12, callback_outputs: 1} =
                stats
+
+      assert %{host_reads: 1, host_read_bytes: 12} = stats
     end
 
     test "a container input counts each leaf it takes" do
@@ -367,6 +373,7 @@ defmodule NxCL.HostCallTest do
         Trace.run(fn -> run_jit(fun).(Nx.iota({2}), Nx.iota({3}), Nx.iota({100_000})) end)
 
       assert %{callback_inputs: 2, callback_input_bytes: 20} = stats
+      assert %{host_reads: 2, host_read_bytes: 20} = stats
     end
 
     test "a callback in a while reads once per iteration" do
@@ -374,6 +381,7 @@ defmodule NxCL.HostCallTest do
         Trace.run(fn -> run_jit(&counted_dynamic/2).(Nx.tensor(0.0), Nx.tensor(5)) end)
 
       assert %{host_calls: 5, callback_inputs: 5, callback_input_bytes: 20} = stats
+      assert %{host_reads: 5, host_read_bytes: 20} = stats
     end
   end
 

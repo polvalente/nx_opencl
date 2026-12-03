@@ -802,11 +802,17 @@ defmodule NxCL.ComplexTest do
     end
   end
 
-  describe "a type the device cannot run" do
-    test "a c128 program raises NxCL.CompilerError naming the extension" do
-      unless capability?(:fp64) do
-        jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
+  describe "a type the device may not run" do
+    test "a c128 program runs, or raises naming the extension" do
+      jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
 
+      if capability?(:fp64) do
+        out = jitted.(Nx.tensor([Complex.new(1.0, 2.0)], type: :c128))
+        assert out.type == {:c, 128}
+
+        want = Nx.tensor([Complex.new(-1.0, -2.0)], type: :c128)
+        assert Nx.to_binary(out) == Nx.to_binary(want)
+      else
         assert_raise NxCL.CompilerError, ~r/missing extension cl_khr_fp64/, fn ->
           jitted.(Nx.tensor([Complex.new(1.0, 2.0)], type: :c128))
         end

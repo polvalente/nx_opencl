@@ -8,6 +8,7 @@ defmodule NxCL.Compiler.Executor do
   # device in a table keyed by ref; the last reader drops each one.
 
   alias Nx.Defn.Composite
+  alias NxCL.Compiler.Evaluator
   alias NxCL.Compiler.Executor.Host
   alias NxCL.Compiler.Executor.Plan
   alias NxCL.Compiler.Executor.Wire
@@ -86,8 +87,10 @@ defmodule NxCL.Compiler.Executor do
 
   defp resident(%{ctx: ctx}, %Nx.Tensor{data: %NxCL.Backend{ctx: ctx}} = tensor), do: tensor
 
-  defp resident(%{key: key}, tensor),
-    do: NxCL.Backend.from_binary(tensor, Nx.to_binary(tensor), device: key)
+  defp resident(%{key: key}, tensor) do
+    known_context!(tensor)
+    NxCL.Backend.from_binary(tensor, Nx.to_binary(tensor), device: key)
+  end
 
   # One wait for all outputs: each blocking read costs a device round trip.
   defp read_outputs(program, ctx, outputs) do
@@ -283,9 +286,18 @@ defmodule NxCL.Compiler.Executor do
   # A tensor already on this device needs no read back or upload.
   defp tensor_buffer(ctx, %Nx.Tensor{data: %NxCL.Backend{ref: ref, ctx: ctx}}), do: ref
 
-  defp tensor_buffer(ctx, tensor),
-    do:
-      ctx
-      |> NxCL.Native.buffer_write(Nx.to_binary(tensor))
-      |> NxCL.Native.ok!("could not upload an argument")
+  defp tensor_buffer(ctx, tensor) do
+    known_context!(tensor)
+
+    ctx
+    |> NxCL.Native.buffer_write(Nx.to_binary(tensor))
+    |> NxCL.Native.ok!("could not upload an argument")
+  end
+
+  # A tensor on a context `Devices` does not know (it crashed since) is not moved
+  # to the run context: raise, as the eager ops do. A host tensor has no context.
+  defp known_context!(%Nx.Tensor{data: %NxCL.Backend{}} = tensor),
+    do: Evaluator.device_opts([tensor])
+
+  defp known_context!(_host), do: :ok
 end

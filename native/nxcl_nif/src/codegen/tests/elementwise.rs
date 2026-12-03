@@ -1,4 +1,4 @@
-use super::super::types::{encode_const, supported, Class, ConstVal};
+use super::super::types::{supported, Class, ConstVal};
 use super::super::{Attr, KernelArg, Operand};
 use super::*;
 
@@ -11,29 +11,15 @@ const BF16: DType = DType::new(Kind::Bf, 16);
 const F16: DType = DType::new(Kind::F, 16);
 
 fn buf(dtype: DType) -> Operand {
-    Operand {
-        dtype,
-        shape: vec![4],
-        constant: None,
-    }
+    super::super::test_support::buf(dtype, &[4])
 }
 
 fn constant(dtype: DType, value: ConstVal) -> Operand {
-    Operand {
-        dtype,
-        shape: vec![],
-        constant: Some(encode_const(dtype, value).unwrap()),
-    }
+    super::super::test_support::constant(dtype, value)
 }
 
 fn instr(op: &str, operands: Vec<Operand>, out: DType, attrs: Vec<Attr>) -> Instr {
-    Instr {
-        op: op.to_string(),
-        operands,
-        out,
-        out_shape: vec![4],
-        attrs,
-    }
+    super::super::test_support::instr(op, operands, out, &[4], attrs)
 }
 
 fn src(op: &str, ins: &[DType], out: DType) -> String {

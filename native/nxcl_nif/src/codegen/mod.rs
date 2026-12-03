@@ -330,6 +330,7 @@ pub fn generate(instr: &Instr, caps: &Caps) -> Result<KernelSpec, String> {
 /// Helpers the unit tests of the codegen modules share.
 #[cfg(test)]
 pub mod test_support {
+    use super::types::{encode_const, ConstVal};
     use super::*;
 
     pub fn buf(dtype: DType, shape: &[usize]) -> Operand {
@@ -337,6 +338,15 @@ pub mod test_support {
             dtype,
             shape: shape.to_vec(),
             constant: None,
+        }
+    }
+
+    /// A scalar constant operand, encoded as the wire carries it.
+    pub fn constant(dtype: DType, value: ConstVal) -> Operand {
+        Operand {
+            dtype,
+            shape: vec![],
+            constant: Some(encode_const(dtype, value).unwrap()),
         }
     }
 
@@ -358,6 +368,30 @@ pub mod test_support {
             out_shape: out_shape.to_vec(),
             attrs,
         }
+    }
+
+    /// A `batched_gemm` of `[batch, m, k]` by `[batch, k, n]`.
+    pub fn gemm(dtype: DType, batch: usize, m: usize, n: usize, k: usize) -> Instr {
+        let op = |shape: [usize; 3]| buf(dtype, &shape);
+        instr(
+            "batched_gemm",
+            vec![op([batch, m, k]), op([batch, k, n])],
+            dtype,
+            &[batch, m, n],
+            [batch, m, n, k]
+                .iter()
+                .map(|&v| Attr::Int(v as i64))
+                .collect(),
+        )
+    }
+
+    /// The first device, or `None` when there is no OpenCL library or device.
+    pub fn device() -> Option<crate::device_ctx::DeviceCtx> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::device_ctx::DeviceCtx::new(None, 0).ok()
+        }))
+        .ok()
+        .flatten()
     }
 
     /// The plan on a device with every extension and Apple's limits.

@@ -1,5 +1,5 @@
-use super::super::test_support::{buf, instr, ints};
-use super::super::types::{encode_const, ConstVal, Kind};
+use super::super::test_support::{buf, constant, instr, ints};
+use super::super::types::{ConstVal, Kind};
 use super::super::Operand;
 use super::*;
 
@@ -13,11 +13,7 @@ const C128: DType = DType::new(Kind::C, 128);
 const BF16: DType = DType::new(Kind::Bf, 16);
 
 fn konst(dtype: DType, v: i128) -> Operand {
-    Operand {
-        dtype,
-        shape: vec![],
-        constant: Some(encode_const(dtype, ConstVal::Int(v)).unwrap()),
-    }
+    constant(dtype, ConstVal::Int(v))
 }
 
 fn gen(i: &Instr) -> KernelSpec {

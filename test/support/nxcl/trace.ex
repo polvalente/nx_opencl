@@ -15,9 +15,21 @@ defmodule NxCL.TestSupport.Trace do
       function (an `:io_call` with no function runs nothing).
     * `:callback_inputs`, `:callback_input_bytes` - the tensors a callback takes
       (one per leaf of `in_template`) and their bytes. Counted from the entry's
-      templates, not from observed reads.
+      templates, so an extra read cannot change them.
+    * `:host_reads`, `:host_read_bytes` - the `NxCL.Native.buffer_read/2` calls that
+      `NxCL.Compiler.Executor.Host` makes, and the bytes they ask for. Observed, so
+      a read of another buffer, or of more bytes than a template holds, changes
+      them. Other reads (the executor's own output and predicate reads) do not count.
     * `:callback_outputs` - the tensors a `:runtime_call` returns (one per leaf of
       its output template).
+
+  A read only reaches the collector because `run/1` sets a global pattern on
+  `buffer_read/2`. `NxCL.TestSupport.NoFallback` mutes the traced process from
+  `Host.read/2` on, so the callback's `Nx.BinaryBackend` calls do not flood the
+  trace, and that mute would hide the reads. The pattern on `buffer_read/2` lifts
+  the mute for the call, and a pattern on `NxCL.Native.ok!/2` mutes again once the
+  read returns. `run/1` sets both patterns on each call and clears them at the end,
+  because tests that trace `buffer_read/2` themselves reset it.
 
   `run/1` raises if a trace pattern matches no function, so a renamed executor
   function fails the test and does not leave a count at zero. A test that expects
@@ -35,13 +47,19 @@ defmodule NxCL.TestSupport.Trace do
     host_calls: 0,
     callback_inputs: 0,
     callback_input_bytes: 0,
-    callback_outputs: 0
+    callback_outputs: 0,
+    host_reads: 0,
+    host_read_bytes: 0
   }
+
+  @read {NxCL.Native, :buffer_read, 2}
+  @read_done {NxCL.Native, :ok!, 2}
 
   @doc "Runs `fun` and returns `{result, counts}`."
   @spec run((-> result)) :: {result, %{atom() => non_neg_integer()}} when result: var
   def run(fun) do
     install_patterns()
+    install_read_patterns()
     collector = Collector.start(@empty, &count(&2, &1))
     Collector.trace_self(collector)
 
@@ -50,6 +68,7 @@ defmodule NxCL.TestSupport.Trace do
       {result, Collector.stop(collector)}
     after
       Collector.discard(collector)
+      clear_read_patterns()
     end
   end
 
@@ -67,6 +86,13 @@ defmodule NxCL.TestSupport.Trace do
          {:trace, _pid, :call, {NxCL.Compiler.Executor.Host, :run, [entry | _]}, _caller}
        ),
        do: host_run(counts, entry)
+
+  defp count(
+         counts,
+         {:trace, _pid, :call, {NxCL.Native, :buffer_read, [_buf, size]},
+          {NxCL.Compiler.Executor.Host, _fun, _arity}}
+       ),
+       do: counts |> bump(:host_reads) |> bump(:host_read_bytes, size)
 
   defp count(counts, _other), do: counts
 
@@ -87,7 +113,28 @@ defmodule NxCL.TestSupport.Trace do
 
   defp bump(counts, key, n \\ 1), do: Map.update!(counts, key, &(&1 + n))
 
-  # Set once per VM. The `Host.run/3` pattern matches the one
+  # Global patterns, so a call from any module reaches the collector. A read
+  # lifts the mute `NxCL.TestSupport.NoFallback` sets in `Host.read/2`; the
+  # `ok!/2` of a callback argument sets it again.
+  defp install_read_patterns() do
+    Code.ensure_loaded!(NxCL.Native)
+
+    1 = :erlang.trace_pattern(@read, [{:_, [], [{:silent, false}, {:message, {:caller}}]}], [])
+
+    1 =
+      :erlang.trace_pattern(
+        @read_done,
+        [{[:_, "could not read a callback argument"], [], [{:silent, true}]}],
+        []
+      )
+  end
+
+  defp clear_read_patterns() do
+    :erlang.trace_pattern(@read, false, [])
+    :erlang.trace_pattern(@read_done, false, [])
+  end
+
+  # Set once per VM. The `Host.run/3` and `put_results/3` patterns match the ones
   # `NxCL.TestSupport.NoFallback` sets, because a pattern on a function replaces the
   # earlier one. Each pattern must match exactly one function.
   defp install_patterns() do
@@ -107,6 +154,14 @@ defmodule NxCL.TestSupport.Trace do
           n -> raise "trace pattern #{inspect(mod)}.#{fun}/#{arity} matched #{n} functions, not 1"
         end
       end
+
+      # The mute that `install_read_patterns/0` sets ends here, as in `NoFallback`.
+      1 =
+        :erlang.trace_pattern(
+          {NxCL.Compiler.Executor, :put_results, 3},
+          [{:_, [], [{:silent, false}]}],
+          [:local]
+        )
 
       :persistent_term.put({__MODULE__, :installed}, true)
     end

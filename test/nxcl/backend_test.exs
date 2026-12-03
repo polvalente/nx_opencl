@@ -203,7 +203,7 @@ defmodule NxCL.BackendTest do
         {result, counts} = NxCL.TestSupport.Trace.run(fn -> fun.(gpu) end)
         # Segments ran, so a host-call count of zero is a real zero.
         assert counts.segment_runs > 0, "#{name}"
-        assert %{host_calls: 0, callback_inputs: 0} = counts, "#{name}"
+        assert %{host_calls: 0, callback_inputs: 0, host_reads: 0} = counts, "#{name}"
 
         for leaf <- Nx.Defn.Composite.flatten_list([result]) do
           assert %NxCL.Backend{} = leaf.data

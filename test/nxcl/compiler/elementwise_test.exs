@@ -977,21 +977,29 @@ defmodule NxCL.ElementwiseTest do
     end
   end
 
-  describe "a type the device cannot run" do
-    test "an f16 program raises NxCL.CompilerError naming the extension" do
-      unless capability?(:fp16) do
-        jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
+  describe "a type the device may not run" do
+    test "an f16 program runs, or raises naming the extension" do
+      jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
 
+      if capability?(:fp16) do
+        out = jitted.(Nx.tensor([1.0], type: :f16))
+        assert out.type == {:f, 16}
+        assert Nx.to_binary(out) == Nx.to_binary(Nx.tensor([-1.0], type: :f16))
+      else
         assert_raise NxCL.CompilerError, ~r/missing extension cl_khr_fp16/, fn ->
           jitted.(Nx.tensor([1.0], type: :f16))
         end
       end
     end
 
-    test "an f64 program raises NxCL.CompilerError naming the extension" do
-      unless capability?(:fp64) do
-        jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
+    test "an f64 program runs, or raises naming the extension" do
+      jitted = Nx.Defn.jit(&Nx.negate/1, compiler: NxCL.Compiler)
 
+      if capability?(:fp64) do
+        out = jitted.(Nx.tensor([1.0], type: :f64))
+        assert out.type == {:f, 64}
+        assert Nx.to_binary(out) == Nx.to_binary(Nx.tensor([-1.0], type: :f64))
+      else
         assert_raise NxCL.CompilerError, ~r/missing extension cl_khr_fp64/, fn ->
           jitted.(Nx.tensor([1.0], type: :f64))
         end

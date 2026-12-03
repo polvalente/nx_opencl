@@ -1,4 +1,4 @@
-use super::super::test_support::buf;
+use super::super::test_support::{buf, gemm};
 use super::super::types::Kind;
 use super::*;
 
@@ -8,20 +8,6 @@ const C64: DType = DType::new(Kind::C, 64);
 
 fn limits(max_wg: usize, local_mem: usize) -> Limits {
     Limits::new(max_wg, local_mem)
-}
-
-fn gemm(dtype: DType, batch: usize, m: usize, n: usize, k: usize) -> Instr {
-    let op = |shape: [usize; 3]| buf(dtype, &shape);
-    Instr {
-        op: "batched_gemm".to_string(),
-        operands: vec![op([batch, m, k]), op([batch, k, n])],
-        out: dtype,
-        out_shape: vec![batch, m, n],
-        attrs: [batch, m, n, k]
-            .iter()
-            .map(|&v| Attr::Int(v as i64))
-            .collect(),
-    }
 }
 
 fn spec(i: &Instr, l: &Limits) -> KernelSpec {
