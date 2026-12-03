@@ -3,7 +3,7 @@ defmodule NxCL.TestSupport.NoFallback do
   A backend that raises on every compute callback, to show that a program runs on
   the device and not on the host CPU.
 
-  `guard/1` runs a function with this backend as the default. Code on the compute
+  `guard/2` runs a function with this backend as the default. Code on the compute
   path that builds an intermediate with the default backend raises `Fallback`.
   Only data movement works: `from_binary`, `to_binary`, `constant`, `inspect`, the
   copy and free callbacks, and `reshape` and `squeeze`, which change only the shape
@@ -12,7 +12,7 @@ defmodule NxCL.TestSupport.NoFallback do
   A host call may compute on the host: a compute callback that runs inside
   `NxCL.Compiler.Executor.Host` goes to `Nx.BinaryBackend` instead of raising.
 
-  `guard/1` also traces calls into `Nx.BinaryBackend` by the running process (an
+  `guard/2` also traces calls into `Nx.BinaryBackend` by the running process (an
   op that names `Nx.BinaryBackend` itself). Such a call is a fallback, also after
   a host call: the trace goes silent while a callback runs, so every call it sees
   was made outside a callback.
@@ -48,11 +48,17 @@ defmodule NxCL.TestSupport.NoFallback do
   @doc """
   Runs `fun` with this backend as the default and returns its result. Raises
   `Fallback` when `Nx.BinaryBackend` computed during `fun` outside a host call callback.
+
+  `default: backend` sets another default backend. Use `NxCL.Backend` to run eager
+  ops: that is the code under test, so this backend cannot be the default there, and
+  the trace of calls into `Nx.BinaryBackend` is the only check.
   """
-  @spec guard((-> result)) :: result when result: var
-  def guard(fun) do
+  @spec guard((-> result), keyword()) :: result when result: var
+  def guard(fun, opts \\ []) do
+    default = Keyword.get(opts, :default, __MODULE__)
+
     {result, %{binary: seen_calls}} =
-      trace(fn -> Nx.with_default_backend(__MODULE__, fun) end)
+      trace(fn -> Nx.with_default_backend(default, fun) end)
 
     binary_calls = compute_calls(seen_calls)
 

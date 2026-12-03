@@ -121,8 +121,10 @@ Both paths run Nx ops through one set of generated kernels.
 - **Host callbacks:** `Nx.runtime_call/4` and `Nx.io_call/2` read back the tensors
   the callback takes, run it on the host and upload the result.
 
-Neither path copies an op to the CPU. A test runs every op family under a backend
-that raises on host compute.
+Neither path copies an op to the CPU. The tests cover every op the lowering handles.
+On the compiler path, a backend that raises on compute is the default. On the eager
+path, the test fails on any call into `Nx.BinaryBackend`. A host callback may
+compute on the host.
 
 ## What is not supported
 

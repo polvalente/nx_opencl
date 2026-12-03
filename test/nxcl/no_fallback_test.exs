@@ -1,21 +1,49 @@
+defmodule NxCL.NoFallbackTest.Control do
+  @moduledoc false
+  # `cond` and `while` need `defn`.
+  import Nx.Defn
+
+  defn branch(x) do
+    if Nx.sum(x) > 4.0, do: x * 2.0, else: x + 1.0
+  end
+
+  defn loop(x) do
+    {_i, x} =
+      while {i = 0, x}, i < 3 do
+        {i + 1, x * 2.0}
+      end
+
+    x
+  end
+end
+
 defmodule NxCL.NoFallbackTest do
   @moduledoc """
-  Ops run on the device, not the host CPU. A backend that raises on every compute
-  callback is the default while a program runs, and calls into `Nx.BinaryBackend`
-  are traced (`NxCL.TestSupport.NoFallback`). Only a host call may compute on the
-  host; `qr`, `eigh`, `svd` and `lu` run on the device.
+  Ops run on the device, not the host CPU. On the compiler path a backend that raises
+  on every compute callback is the default while a program runs. On the eager path
+  `NxCL.Backend` is the default, so the test fails on any call into
+  `Nx.BinaryBackend` instead (`NxCL.TestSupport.NoFallback`). Only a host call may
+  compute on the host; `qr`, `eigh`, `svd` and `lu` run on the device.
+
+  A case lists each op family. `NxCL.TestSupport.LoweredOps` reads the ops that
+  `NxCL.Compiler.Lower` handles from the compiled module, and one test fails when
+  no case reaches one of them.
   """
   use ExUnit.Case, async: false
 
+  alias Nx.Defn.Composite
+  alias NxCL.NoFallbackTest.Control
+  alias NxCL.TestSupport.LoweredOps
   alias NxCL.TestSupport.NoFallback
 
   @moduletag :opencl
 
   # Ops by family, built at run time so each test owns its tensors. The list covers
   # every elementwise op, the reductions, scans, windows and sorts, the shape ops, the
-  # indexing ops, `conv`, `fft` and the linear algebra ops. The ops of a family that
-  # share a lowering (the comparison ops, say) are all in it, and the integer and
-  # complex ops have lists of their own (`c_` marks a complex input).
+  # indexing ops, `conv`, `fft`, the linear algebra ops, `cond`, `while` and the host
+  # calls. The ops of a family that share a lowering (the comparison ops, say) are all
+  # in it, and the integer and complex ops have lists of their own (`c_` marks a
+  # complex input). The lowering test below names any op that no case reaches.
   @float_unary ~w(exp expm1 log log1p sqrt rsqrt cbrt sin cos tan asin acos atan sinh cosh tanh
                   asinh acosh atanh erf erfc erf_inv sigmoid negate abs sign floor ceil round
                   is_nan is_infinity logical_not)a
@@ -30,7 +58,9 @@ defmodule NxCL.NoFallbackTest do
   @named ~w(top_k transpose reshape squeeze broadcast reverse pad concatenate stack slice
             put_slice take take_along_axis gather indexed_add indexed_put select clip as_type
             dot conv iota eye tile new_axis fft ifft fft2 ifft2 rfft irfft cholesky
-            triangular_solve determinant qr eigh svd lu solve window_scatter_max)a
+            triangular_solve determinant qr eigh svd lu solve window_scatter_max
+            window_scatter_min phase bitcast reduce reduce_init reduce_fold window_reduce
+            all_close stop_grad io_call runtime_call cond while)a
 
   @op_names @float_unary ++
               @float_binary ++
@@ -110,6 +140,39 @@ defmodule NxCL.NoFallbackTest do
     do:
       {&Nx.window_scatter_max(&1, &2, 0.0, {2}, padding: :valid), [vec(), Nx.tensor([1.0, 2.0])]}
 
+  defp op(:window_scatter_min),
+    do:
+      {&Nx.window_scatter_min(&1, &2, 0.0, {2}, padding: :valid), [vec(), Nx.tensor([1.0, 2.0])]}
+
+  defp op(:phase), do: {&Nx.phase/1, [cplx()]}
+  defp op(:bitcast), do: {&Nx.bitcast(&1, :s32), [vec()]}
+
+  # The three `reduce` bodies take three paths: a monoid with its identity as the
+  # start value, a monoid with another start value, and a body that is not a monoid.
+  defp op(:reduce), do: {&Nx.reduce(&1, 0.0, fn a, b -> Nx.add(a, b) end), [spd()]}
+  defp op(:reduce_init), do: {&Nx.reduce(&1, 1.0, fn a, b -> Nx.add(a, b) end), [spd()]}
+
+  defp op(:reduce_fold),
+    do: {&Nx.reduce(&1, 0.0, fn a, b -> Nx.subtract(a, b) end), [spd()]}
+
+  defp op(:window_reduce),
+    do: {&Nx.window_reduce(&1, 0.0, {2}, fn a, b -> Nx.add(a, b) end), [vec()]}
+
+  defp op(:all_close), do: {&Nx.all_close(&1, &1), [vec()]}
+  defp op(:stop_grad), do: {&Nx.Defn.Kernel.stop_grad/1, [vec()]}
+  defp op(:io_call), do: {&Nx.io_call(&1, fn t -> t end), [vec()]}
+  defp op(:runtime_call), do: {&Nx.runtime_call(&1, &1, fn t, _opts -> Nx.add(t, 1) end), [vec()]}
+  defp op(:cond), do: {&Control.branch/1, [vec()]}
+  defp op(:while), do: {&Control.loop/1, [vec()]}
+
+  # An eager result stays on the device. A compiler result comes back on the default
+  # backend, so only the eager path checks it.
+  defp assert_on_device(result) do
+    for leaf <- Composite.flatten_list([result]) do
+      assert %Nx.Tensor{data: %NxCL.Backend{}} = leaf
+    end
+  end
+
   describe "the backend" do
     test "moves data and raises on compute" do
       t = Nx.tensor([1.0, 2.0], backend: NoFallback)
@@ -135,6 +198,14 @@ defmodule NxCL.NoFallbackTest do
       end
     end
 
+    test "with the device backend as default, a call into Nx.BinaryBackend raises" do
+      a = Nx.tensor([1.0, 2.0], backend: Nx.BinaryBackend)
+
+      assert_raise NoFallback.Fallback, ~r/Nx.BinaryBackend computed outside a host call/, fn ->
+        NoFallback.guard(fn -> Nx.add(a, a) end, default: NxCL.Backend)
+      end
+    end
+
     test "the trace stops after a raise" do
       assert_raise NoFallback.Fallback, fn -> NoFallback.guard(fn -> Nx.iota({3}) end) end
       a = Nx.tensor([1.0], backend: Nx.BinaryBackend)
@@ -146,6 +217,50 @@ defmodule NxCL.NoFallbackTest do
 
       assert {:flags, []} = :erlang.trace_info(self(), :flags)
       assert {:tracer, []} = :erlang.trace_info(self(), :tracer)
+    end
+  end
+
+  describe "the lowering" do
+    # Nx builds these two ops as blocks, so no graph holds the op itself: the block
+    # clause lowers them.
+    @unreached %{
+      logical_not: "Nx builds it as Nx.Block.LogicalNot",
+      phase: "Nx builds it as Nx.Block.Phase"
+    }
+
+    test "the walker reads the ops the public lists name" do
+      derived = LoweredOps.derived()
+
+      listed =
+        NxCL.Compiler.Ops.unary_ops() ++
+          NxCL.Compiler.Ops.binary_ops() ++
+          Enum.map(Map.keys(NxCL.Compiler.Lower.Shared.scan_blocks()), &{:block, &1})
+
+      assert Enum.reject(listed, &MapSet.member?(derived, &1)) == []
+    end
+
+    test "a case reaches every op the lowering handles" do
+      missing = MapSet.difference(LoweredOps.derived(), reached())
+      missing = Enum.sort(MapSet.difference(missing, MapSet.new(Map.keys(@unreached))))
+
+      assert missing == [], "no case reaches these ops: #{inspect(missing)}"
+    end
+
+    test "an op allowed as unreached is derived and unreached" do
+      derived = LoweredOps.derived()
+      reached = reached()
+
+      stale =
+        Enum.filter(Map.keys(@unreached), &(not MapSet.member?(derived, &1) or &1 in reached))
+
+      assert stale == []
+    end
+
+    defp reached do
+      Enum.reduce(@op_names, MapSet.new(), fn name, acc ->
+        {fun, args} = op(name)
+        MapSet.union(acc, LoweredOps.reached(Nx.Defn.debug_expr_apply(fun, args)))
+      end)
     end
   end
 
@@ -186,15 +301,16 @@ defmodule NxCL.NoFallbackTest do
       test "#{name} computes on the device" do
         {fun, args} = op(unquote(name))
 
-        {_, seen} =
-          NoFallback.trace(fn ->
-            Nx.with_default_backend(NxCL.Backend, fn ->
+        result =
+          NoFallback.guard(
+            fn ->
               args = Enum.map(args, &Nx.backend_copy(&1, NxCL.Backend))
               apply(Nx.Defn.jit(fun, compiler: Nx.Defn.Evaluator), args)
-            end)
-          end)
+            end,
+            default: NxCL.Backend
+          )
 
-        assert NoFallback.compute_calls(seen.binary) == []
+        assert_on_device(result)
       end
     end
   end
