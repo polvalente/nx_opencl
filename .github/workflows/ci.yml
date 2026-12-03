@@ -34,12 +34,16 @@ jobs:
           sudo apt-get install -y pocl-opencl-icd ocl-icd-libopencl1 ocl-icd-opencl-dev clinfo
           clinfo --list
 
+      # `priv/native` holds the crate's `.so`. Rustler copies it only when
+      # `NxCL.Native` compiles, so a cached `_build` with no `priv/native` would
+      # skip the copy and the NIF would not load.
       - uses: actions/cache@v4
         with:
           path: |
             deps
             _build
             native/nxcl_nif/target
+            priv/native
           key: build-${{ runner.os }}-${{ hashFiles('mise.toml', 'mix.lock', 'native/nxcl_nif/Cargo.lock') }}
           restore-keys: |
             build-${{ runner.os }}-
@@ -63,7 +67,7 @@ jobs:
         working-directory: native/nxcl_nif
         run: |
           cargo fmt --check
-          cargo clippy -- -D warnings
+          cargo clippy --all-targets -- -D warnings
 
       # `cargo test --lib` is unverified on Linux; it has run on macOS only. The
       # crate is a Rustler cdylib that leaves `enif_*` symbols undefined, and a test
