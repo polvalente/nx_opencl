@@ -284,7 +284,7 @@ pub fn is_fft(op: &str) -> bool {
     fft::handles(op)
 }
 
-/// `triangular_solve`, `cholesky` and `lu`.
+/// `triangular_solve`, `cholesky`, `lu` and `qr`.
 pub fn is_linalg(op: &str) -> bool {
     linalg::handles(op)
 }

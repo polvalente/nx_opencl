@@ -20,7 +20,7 @@ use super::movement::{pragmas, Kernel};
 use super::types::{bf16_helpers, load_as, math_of, store_as, TypeInfo};
 use super::{checked_product, expect_operands, Attr, Caps, Instr, Limits, Plan};
 
-const OPS: [&str; 3] = ["triangular_solve", "cholesky", "lu"];
+const OPS: [&str; 4] = ["triangular_solve", "cholesky", "lu", "qr"];
 
 pub fn handles(op: &str) -> bool {
     OPS.contains(&op)
@@ -341,6 +341,7 @@ pub fn generate(instr: &Instr, caps: &Caps, limits: &Limits) -> Result<Plan, Str
         "triangular_solve" => triangular_solve(instr, caps),
         "cholesky" => cholesky(instr, caps, limits),
         "lu" => super::factor::lu(instr, limits),
+        "qr" => super::factor::qr(instr, limits),
         other => Err(format!("no linalg codegen for op {}", other)),
     }
 }

@@ -491,6 +491,27 @@ defmodule NxCL.Compiler.Lower do
     end
   end
 
+  # One kernel for `f32` and integer input; other types lower through the default.
+  defp expand(
+         %T{
+           data: %Nx.Defn.Expr{
+             id: id,
+             op: :block,
+             args: [%Nx.Block.LinAlg.QR{eps: eps} = struct, [x] = args, default, _fun]
+           }
+         } = node,
+         state
+       ) do
+    case Block.decision(struct, args) do
+      :native ->
+        {state, refs} = Shared.qr(state, ref(state, x), default, eps)
+        put_ref(state, id, {:tuple, refs})
+
+      :default ->
+        Block.lower(state, node, &expand/2)
+    end
+  end
+
   # Nx pads or crops the axis to `:length` first.
   defp expand(%T{data: %Nx.Defn.Expr{op: op, args: [x, opts]}} = node, state)
        when op in [:fft, :ifft] do

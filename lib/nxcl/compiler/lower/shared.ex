@@ -230,6 +230,43 @@ defmodule NxCL.Compiler.Lower.Shared do
   end
 
   @doc """
+  Pushes a native `qr` of `ref` and splits its packed `f32` result into the refs
+  of `q` and `r`. `out` is the `{q, r}` result template, already cropped for the
+  mode, and `eps` is the zero threshold of the block. The kernel packs `q` and
+  `r` flattened, one after the other, on the last axis; slices and reshapes
+  (free) split them. Both Nx's lowering and the eager backend call this.
+  """
+  @spec qr(builder(), Instruction.ref(), {tensor(), tensor()}, number()) ::
+          {builder(), [Instruction.ref()]}
+  def qr(state, ref, {%T{shape: q_shape}, %T{shape: r_shape}}, eps) do
+    batch = q_shape |> Tuple.to_list() |> Enum.drop(-2)
+    size = fn shape -> shape |> Tuple.to_list() |> Enum.take(-2) |> Enum.product() end
+    {q_size, r_size} = {size.(q_shape), size.(r_shape)}
+    packed = List.to_tuple(batch ++ [q_size + r_size])
+    {state, eps_ref} = put_const(state, eps, {:f, 32})
+    {state, packed_ref} = push(state, Ops.qr(ref, eps_ref, {:f, 32}, packed))
+    {state, zero} = put_const(state, 0, {:s, 64})
+    {state, r_start} = put_const(state, q_size, {:s, 64})
+    strides = List.duplicate(1, length(batch) + 1)
+
+    {[rq, rr], state} =
+      Enum.map_reduce([{zero, q_size, q_shape}, {r_start, r_size, r_shape}], state, fn
+        {start, len, shape}, state ->
+          starts = List.duplicate(zero, length(batch)) ++ [start]
+          lengths = batch ++ [len]
+          part_shape = List.to_tuple(lengths)
+
+          {state, part} =
+            push(state, Ops.slice(packed_ref, starts, {:f, 32}, part_shape, lengths, strides))
+
+          {state, flat} = push(state, Ops.alias_op(:reshape, part, {:f, 32}, shape))
+          {flat, state}
+      end)
+
+    {state, [rq, rr]}
+  end
+
+  @doc """
   Crops or zero-pads `axis` of `ref` to the length of `out` on that axis.
   """
   @spec fit_axis(

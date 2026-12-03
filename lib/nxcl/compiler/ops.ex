@@ -501,6 +501,16 @@ defmodule NxCL.Compiler.Ops do
   end
 
   @doc """
+  `qr` of a batch of matrices of `f32` or an integer type. `eps` is a ref to a
+  constant `f32`. The result is `f32` with `{batch..., q_size + r_size}` as its
+  shape: the values of `q`, then of `r`, flattened for each matrix.
+  """
+  @spec qr(Instruction.ref(), Instruction.ref(), Nx.Type.t(), tuple()) :: Instruction.t()
+  def qr(operand, eps, type, shape) do
+    %Instruction{op: :qr, operands: [operand, eps], out_type: type, out_shape: shape}
+  end
+
+  @doc """
   `fft` or `ifft` along `axis` of a complex operand whose axis already has the
   transform length. `ifft` divides by the length, as Nx does.
   """

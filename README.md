@@ -115,17 +115,22 @@ Both paths run Nx ops through one set of generated kernels.
 - **Indexing:** `gather`, `take`, `take_along_axis`, `indexed_add`, `indexed_put`.
 - **Control flow:** nested `cond` and `while`.
 - **Linear algebra and FFT:** Cholesky, triangular solve, determinant, `solve`,
-  `qr`, `eigh`, `svd`, `lu`, `fft` and `ifft`. `lu` of `f32` and integer input is
-  one kernel per matrix. At 64 x 64 it takes about 2.7 ms (was 270 ms). Each
-  matrix runs on one work-group, so one large matrix uses one GPU core: a
-  1024 x 1024 `lu` takes about 230 ms. `qr`, `eigh`, `svd`, and `lu` of other
-  types lower through Nx's default implementation. `eigh` and `svd` run 60,000 to
-  70,000 kernel launches per call: a 64 x 64 `eigh` takes about 1.6 s and `svd`
-  about 1.9 s. The `svd` error (`U S V^H` against the input) is about 2e-4 at
-  n = 64 in `f32`, the same as the default on `Nx.BinaryBackend`. It comes from
-  the stopping tolerance of the algorithm, not from `f32` rounding. Times are from an Apple M4 Max.
+  `qr`, `eigh`, `svd`, `lu`, `fft` and `ifft`. `lu` and `qr` of `f32` and integer
+  input are one kernel per matrix. At 64 x 64, `lu` takes about 2.7 ms (was
+  270 ms) and `qr` about 1.2 ms (was about 77 ms). Each matrix runs on one work-group,
+  so one large matrix uses one GPU core: a 1024 x 1024 `lu` takes about 230 ms.
+  `eigh`, `svd`, and `lu` and `qr` of other types lower through Nx's default
+  implementation. `eigh` and `svd` run 60,000 to 70,000 kernel launches per call: a
+  64 x 64 `eigh` takes about 1.6 s and `svd` about 1.9 s. The `svd` error
+  (`U S V^H` against the input) is about 2e-4 at n = 64 in `f32`, the same as the
+  default on `Nx.BinaryBackend`. It comes from the stopping tolerance of the
+  algorithm, not from `f32` rounding. Times are from an Apple M4 Max.
   Signs and order can differ from `Nx.BinaryBackend`. The `lu` kernel can pick
-  another pivot when two rows tie within rounding.
+  another pivot when two rows tie within rounding. For wide input, the last row
+  of `R` and last column of `Q` of the `qr` kernel can have the opposite sign of
+  the default's. Positions below the diagonal of `R` hold zeros where the default
+  gives NaN or rounding residue. A column whose sum of squares below the diagonal
+  is under `eps` is skipped.
 - **Host callbacks:** `Nx.runtime_call/4` and `Nx.io_call/2` read back the tensors
   the callback takes, run it on the host and upload the result.
 

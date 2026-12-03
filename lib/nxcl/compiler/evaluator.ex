@@ -511,6 +511,10 @@ defmodule NxCL.Compiler.Evaluator do
     run(out, [x], fn st, [{rx, _}] -> Shared.lu(st, rx, out) end)
   end
 
+  defp native_block(%Nx.Block.LinAlg.QR{eps: eps}, out, [x]) do
+    run(out, [x], fn st, [{rx, _}] -> Shared.qr(st, rx, out, eps) end)
+  end
+
   defp native_block(%{__struct__: mod, axis: axis, reverse: reverse}, out, [x]) do
     case Map.fetch(Shared.scan_blocks(), mod) do
       {:ok, op} -> scan(op, out, x, axis, reverse)

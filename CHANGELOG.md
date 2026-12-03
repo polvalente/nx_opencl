@@ -12,13 +12,18 @@ same programs and kernels.
 - Ops: elementwise, shape, reductions, scans, windows, sort, `dot`, `conv`,
   gather, take, indexed add and put, `cond`, `while`, `runtime_call`, `io_call`,
   Cholesky, triangular solve, FFT (also on `c64` and `c128`) and the `Nx.Block` ops.
-- `lu` of `f32` and integer input is one kernel per matrix. At 64 x 64 it takes
-  about 2.7 ms (was 270 ms) on an Apple M4 Max. Each matrix runs on one
-  work-group, so one large matrix uses one GPU core. `qr`, `eigh`, `svd`, and `lu`
-  of other types lower through their default implementation and run on the
-  device. `eigh` and `svd` run 60,000 to 70,000 kernel launches per call: a
-  64 x 64 `eigh` takes about 1.6 s and `svd` about 1.9 s. A block whose default
-  cannot lower raises. Only `runtime_call` and `io_call` call back into the host.
+- `lu` and `qr` of `f32` and integer input are one kernel per matrix. At 64 x 64,
+  `lu` takes about 2.7 ms (was 270 ms) and `qr` about 1.2 ms (was about 77 ms) on an
+  Apple M4 Max. Each matrix runs on one work-group, so one large matrix uses one
+  GPU core. `eigh`, `svd`, and `lu` and `qr` of other types lower through their
+  default implementation and run on the device. `eigh` and `svd` run 60,000 to
+  70,000 kernel launches per call: a 64 x 64 `eigh` takes about 1.6 s and `svd` about
+  1.9 s. For wide input, the last row of `R` and last column of `Q` of the `qr`
+  kernel can have the opposite sign of the default's. Positions below the
+  diagonal of `R` hold zeros where the default gives NaN or rounding residue. A
+  column whose sum of squares below the diagonal is under `eps` is skipped. A
+  block whose default cannot lower raises. Only `runtime_call` and `io_call` call
+  back into the host.
 - `NxCL.Backend` runs no op on the CPU. An op with no lowering raises
   `ArgumentError`.
 - `Nx.to_binary/2` on a vectorized `NxCL.Backend` tensor returns every element.
