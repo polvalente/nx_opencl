@@ -69,13 +69,11 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
 
-      # `cargo test --lib` is unverified on Linux; it has run on macOS only. The
-      # crate is a Rustler cdylib that leaves `enif_*` symbols undefined, and a test
-      # binary may fail to link because of them. The step may fail until it passes
-      # once. If it fails with undefined `enif_*` symbols, drop it.
+      # The crate unit tests (generated kernel source, the SIGCHLD reset) need no
+      # device, so they fail fast, before the 40-minute suite. They link and pass
+      # on Linux (238 tests in the first run).
       - name: Cargo unit tests
         working-directory: native/nxcl_nif
-        continue-on-error: true
         run: cargo test --lib
 
       # `mix test` runs in the test env and `mix check` in dev. Both use the same

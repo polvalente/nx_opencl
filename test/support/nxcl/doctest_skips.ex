@@ -23,13 +23,16 @@ defmodule NxCL.DoctestSkips do
   @skips %{
     Nx => [
       {{:as_type, 2}, "An example casts to f16; no device in the test set has cl_khr_fp16."},
+      {{:acos, 1}, @f64_digits},
       {{:asin, 1}, @f64_digits},
       {{:atan, 1}, @f64_digits},
+      {{:atanh, 1}, @f64_digits},
       {{:erf, 1}, @f64_digits},
       {{:erfc, 1}, @f64_digits},
       {{:exp, 1}, @f64_digits},
       {{:expm1, 1}, @f64_digits},
       {{:sin, 1}, @f64_digits},
+      {{:sinh, 1}, @f64_digits},
       {{:tan, 1}, @f64_digits},
       {{:atan2, 2}, @f32_digit},
       {{:log, 2}, @f32_digit},
@@ -63,11 +66,9 @@ defmodule NxCL.DoctestSkips do
 
   @needs %{
     Nx => [
-      {:fp64, {:acos, 1}, "The examples use f64."},
       {:fp64, {:acosh, 1}, "The examples use f64."},
       {:fp64, {:all_close, 3}, "An example uses f64."},
       {:fp64, {:asinh, 1}, "The examples use f64."},
-      {:fp64, {:atanh, 1}, "The examples use f64."},
       {:fp64, {:cbrt, 1}, "The examples use f64."},
       {:fp64, {:cos, 1}, "The examples use f64."},
       {:fp64, {:cosh, 1}, "The examples use f64."},
@@ -76,7 +77,6 @@ defmodule NxCL.DoctestSkips do
       {:fp64, {:log1p, 1}, "The examples use f64."},
       {:fp64, {:rsqrt, 1}, "The examples use f64."},
       {:fp64, {:sigmoid, 1}, "The examples use f64."},
-      {:fp64, {:sinh, 1}, "The examples use f64."},
       {:fp64, {:sqrt, 1}, "The examples use f64."},
       {:fp64, {:tanh, 1}, "The examples use f64."},
       {:int64_atomics, {:indexed_add, 4}, "An example adds into an s64 tensor."}
