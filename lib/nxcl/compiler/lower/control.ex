@@ -221,12 +221,15 @@ defmodule NxCL.Compiler.Lower.Control do
   end
 
   # A counter that starts, steps and ends at literals has a known trip count, so
-  # the executor reads no predicate.
-  defp static_count([start | _], [counter | _], pred, [next | _]) do
-    with {:ok, from} <- literal(start),
+  # the executor reads no predicate. The predicate names the counter, so it may
+  # sit at any leaf of the carry.
+  defp static_count(initial, arg, pred, body) do
+    with {:ok, id, kind, bound} <- compare(pred),
+         idx when idx != nil <- Enum.find_index(arg, &(&1.data.id == id)),
+         counter = Enum.at(arg, idx),
+         {:ok, from} <- literal(Enum.at(initial, idx)),
          true <- integer_type?(counter.type),
-         {:ok, kind, bound} <- compare(pred, counter),
-         {:ok, step} <- increment(next, counter),
+         {:ok, step} <- increment(Enum.at(body, idx), counter),
          {:ok, count} <- trip_count(kind, from, bound, step),
          true <- fits?(counter.type, from + count * step) do
       {:ok, count}
@@ -235,8 +238,6 @@ defmodule NxCL.Compiler.Lower.Control do
     end
   end
 
-  defp static_count(_initial, _arg, _pred, _body), do: :error
-
   defp literal(%T{data: %Nx.Defn.Expr{op: :constant, args: [n]}}) when is_integer(n),
     do: {:ok, n}
 
@@ -244,18 +245,15 @@ defmodule NxCL.Compiler.Lower.Control do
 
   defp integer_type?({kind, _}), do: kind in [:s, :u]
 
-  defp compare(
-         %T{data: %Nx.Defn.Expr{op: op, args: [%T{data: %Nx.Defn.Expr{id: id}}, bound]}},
-         %T{data: %Nx.Defn.Expr{id: id}}
-       )
+  defp compare(%T{data: %Nx.Defn.Expr{op: op, args: [%T{data: %Nx.Defn.Expr{id: id}}, bound]}})
        when op in [:less, :less_equal, :greater, :greater_equal] do
     case literal(bound) do
-      {:ok, n} -> {:ok, op, n}
+      {:ok, n} -> {:ok, id, op, n}
       :error -> :error
     end
   end
 
-  defp compare(_pred, _counter), do: :error
+  defp compare(_pred), do: :error
 
   defp increment(
          %T{data: %Nx.Defn.Expr{op: :add, args: [a, b]}},

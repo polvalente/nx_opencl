@@ -5,11 +5,25 @@
 use super::test_support::{buf, device, gemm, instr, ints};
 use super::test_support::{plan, starts_guarded};
 use super::types::{DType, Kind};
-use super::{generate_plan, Attr, Instr};
+use super::{generate_plan, Attr, Instr, Operand};
 use crate::kernel::CompiledKernel;
 
 const F32: DType = DType::new(Kind::F, 32);
 const C64: DType = DType::new(Kind::C, 64);
+const S32: DType = DType::new(Kind::S, 32);
+
+/// A `qr` of `shape` with the cropped (`cols`) q and r packed into one axis.
+fn qr(dtype: DType, shape: &[usize], cols: usize) -> Instr {
+    let (m, n) = (shape[shape.len() - 2], shape[shape.len() - 1]);
+    let eps = Operand {
+        dtype: F32,
+        shape: vec![],
+        constant: Some(1.0e-10f32.to_ne_bytes().to_vec()),
+    };
+    let mut out = shape[..shape.len() - 2].to_vec();
+    out.push(cols * (m + n));
+    instr("qr", vec![buf(dtype, shape), eps], F32, &out, vec![])
+}
 
 fn samples() -> Vec<Instr> {
     let window = ints(&[2, 2, 1, 1, 1, 1, 0, 0, 0, 0]);
@@ -73,6 +87,22 @@ fn samples() -> Vec<Instr> {
         ),
         instr("fft", vec![buf(C64, &[64])], C64, &[64], ints(&[0])),
         instr("fft", vec![buf(C64, &[30])], C64, &[30], ints(&[0])),
+        instr(
+            "lu",
+            vec![buf(F32, &[2, 40, 40])],
+            F32,
+            &[2, 3, 40, 40],
+            vec![],
+        ),
+        instr("lu", vec![buf(S32, &[3, 3])], F32, &[3, 3, 3], vec![]),
+        qr(F32, &[40, 40], 40),
+        qr(F32, &[2, 70, 33], 33),
+        qr(F32, &[2, 70, 33], 70),
+        qr(F32, &[33, 70], 33),
+        qr(F32, &[3, 5, 5], 5),
+        qr(S32, &[3, 3], 3),
+        qr(F32, &[256, 256], 256),
+        qr(F32, &[257, 257], 257),
     ]
 }
 
@@ -101,6 +131,36 @@ fn per_item_and_per_group_kernels_start_with_their_guard() {
     {
         for pass in &plan(i).passes {
             assert!(starts_guarded(&pass.source), "{} / {}", i.op, pass.entry);
+        }
+    }
+}
+
+/// The device may allow a kernel fewer items per group than the device limit
+/// (registers, local memory). A launch above it fails, and nothing else checks.
+#[test]
+fn factor_kernels_allow_the_group_size_they_launch_with() {
+    let Some(ctx) = device() else {
+        eprintln!("no OpenCL device: skipped");
+        return;
+    };
+    for i in samples()
+        .iter()
+        .filter(|i| matches!(i.op.as_str(), "lu" | "qr"))
+    {
+        let plan = generate_plan(i, &ctx.caps, &ctx.limits).unwrap();
+        for pass in &plan.passes {
+            let kernel =
+                CompiledKernel::compile(&ctx, &pass.source, &pass.entry, &pass.build_options)
+                    .unwrap();
+            let allowed = kernel.kernel.get_work_group_size(ctx.device.id()).unwrap();
+            assert!(
+                allowed >= pass.local[0],
+                "{} on {:?}: the kernel allows {} items, the launch uses {}",
+                pass.entry,
+                i.operands[0].shape,
+                allowed,
+                pass.local[0]
+            );
         }
     }
 }

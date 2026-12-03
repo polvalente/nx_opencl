@@ -491,6 +491,26 @@ defmodule NxCL.Compiler.Ops do
   end
 
   @doc """
+  `lu` of a batch of square matrices of `f32` or an integer type. The result is
+  `f32` with `{batch..., 3, n, n}` as its shape: `p`, `l` and `u` stacked on the
+  axis before the last two.
+  """
+  @spec lu(Instruction.ref(), Nx.Type.t(), tuple()) :: Instruction.t()
+  def lu(operand, type, shape) do
+    %Instruction{op: :lu, operands: [operand], out_type: type, out_shape: shape}
+  end
+
+  @doc """
+  `qr` of a batch of matrices of `f32` or an integer type. `eps` is a ref to a
+  constant `f32`. The result is `f32` with `{batch..., q_size + r_size}` as its
+  shape: the values of `q`, then of `r`, flattened for each matrix.
+  """
+  @spec qr(Instruction.ref(), Instruction.ref(), Nx.Type.t(), tuple()) :: Instruction.t()
+  def qr(operand, eps, type, shape) do
+    %Instruction{op: :qr, operands: [operand, eps], out_type: type, out_shape: shape}
+  end
+
+  @doc """
   `fft` or `ifft` along `axis` of a complex operand whose axis already has the
   transform length. `ifft` divides by the length, as Nx does.
   """

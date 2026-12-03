@@ -76,9 +76,63 @@ defmodule NxCL.BlockTest do
              "bad decision for #{inspect(mod)}: #{inspect(decision)}"
     end
 
-    for mod <- [Nx.Block.LinAlg.QR, Nx.Block.LinAlg.Eigh, Nx.Block.LinAlg.SVD, Nx.Block.LinAlg.LU] do
+    for mod <- [Nx.Block.LinAlg.Eigh, Nx.Block.LinAlg.SVD] do
       assert Block.decision(struct(mod)) == :default
     end
+
+    for mod <- [Nx.Block.LinAlg.LU, Nx.Block.LinAlg.QR] do
+      assert Block.decision(struct(mod)) == :native
+    end
+  end
+
+  test "the decision for lu follows the input type" do
+    lu = %Nx.Block.LinAlg.LU{}
+
+    for type <- [{:f, 32}, {:s, 8}, {:s, 32}, {:s, 64}, {:u, 8}, {:u, 32}, {:u, 64}] do
+      assert Block.decision(lu, [Nx.iota({2, 2}, type: type)]) == :native, inspect(type)
+    end
+
+    for type <- [{:f, 64}, {:f, 16}, {:bf, 16}, {:c, 64}, {:c, 128}] do
+      assert Block.decision(lu, [Nx.iota({2, 2}, type: type)]) == :default, inspect(type)
+    end
+
+    # Other structs ignore the arguments.
+    assert Block.decision(%Nx.Block.LinAlg.Cholesky{}, [Nx.iota({2, 2}, type: :f64)]) == :native
+    assert Block.decision(%Nx.Block.LinAlg.Eigh{}, [Nx.iota({2, 2})]) == :default
+  end
+
+  test "the decision for qr follows the input type, the mode and eps" do
+    for type <- [{:f, 32}, {:s, 8}, {:s, 32}, {:s, 64}, {:u, 8}, {:u, 32}, {:u, 64}],
+        mode <- [:reduced, :complete] do
+      qr = %Nx.Block.LinAlg.QR{mode: mode}
+      assert Block.decision(qr, [Nx.iota({2, 2}, type: type)]) == :native, inspect({type, mode})
+    end
+
+    qr = %Nx.Block.LinAlg.QR{}
+
+    for type <- [{:f, 64}, {:f, 16}, {:bf, 16}, {:c, 64}, {:c, 128}] do
+      assert Block.decision(qr, [Nx.iota({2, 2}, type: type)]) == :default, inspect(type)
+    end
+
+    a = Nx.iota({3, 2}, type: :f32)
+
+    # An integer `eps` is a number too; a zero or negative `eps` and anything that is
+    # not a number keep the default.
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: 1}, [a]) == :native
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: 1.0e-6}, [a]) == :native
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: 0}, [a]) == :default
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: 0.0}, [a]) == :default
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: -1.0e-6}, [a]) == :default
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: :nan}, [a]) == :default
+    assert Block.decision(%Nx.Block.LinAlg.QR{eps: Nx.tensor(1.0e-6)}, [a]) == :default
+
+    # A mode Nx would reject, a vector and wrong argument lists. Nx rejects a zero
+    # dimension at the tensor, so there is no such input.
+    assert Block.decision(%Nx.Block.LinAlg.QR{mode: :economy}, [a]) == :default
+    assert Block.decision(qr, [Nx.iota({3})]) == :default
+    assert Block.decision(qr, []) == :default
+    assert Block.decision(qr, [a, a]) == :default
+    assert Block.decision(qr, [:not_a_tensor]) == :default
   end
 
   test "every struct has a case, and every case lowers" do
@@ -107,7 +161,9 @@ defmodule NxCL.BlockTest do
       Nx.Block.CumulativeProduct => :cumulative_product,
       Nx.Block.CumulativeMin => :cumulative_min,
       Nx.Block.CumulativeMax => :cumulative_max,
-      Nx.Block.LinAlg.Cholesky => :cholesky
+      Nx.Block.LinAlg.Cholesky => :cholesky,
+      Nx.Block.LinAlg.LU => [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape],
+      Nx.Block.LinAlg.QR => [:qr, :slice, :reshape, :slice, :reshape]
     }
 
     assert Enum.sort(Map.keys(native)) ==
@@ -117,7 +173,199 @@ defmodule NxCL.BlockTest do
 
     for {mod, op} <- native do
       {fun, args} = Map.fetch!(cases(), mod)
-      assert ops(lower(fun, args)) == [op], inspect(mod)
+      assert ops(lower(fun, args)) == List.wrap(op), inspect(mod)
+    end
+  end
+
+  describe "lu" do
+    defp lu_program(type, shape) do
+      lower(&Nx.LinAlg.lu/1, [Nx.iota(shape, type: type)])
+    end
+
+    test "is one kernel, three slices and three reshapes, with the factors in the slices" do
+      program = lu_program(:f32, {2, 5, 5})
+      assert ops(program) == [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape]
+
+      [lu | rest] = program.instructions
+      assert {lu.out_type, lu.out_shape, lu.operands} == {{:f, 32}, {2, 3, 5, 5}, [{:input, 0}]}
+
+      slices = Enum.filter(rest, &(&1.op == :slice))
+
+      assert Enum.all?(
+               slices,
+               &(&1.out_shape == {2, 1, 5, 5} and &1.operands |> hd() == {:result, 0})
+             )
+
+      # The constant starts are 0 on every axis but the third from the end.
+      starts =
+        for s <- slices do
+          for ref <- tl(s.operands), do: elem(Enum.at(program.constants, elem(ref, 1)), 0)
+        end
+
+      assert starts == [[0, 0, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0]]
+
+      reshapes = Enum.filter(rest, &(&1.op == :reshape))
+      assert Enum.all?(reshapes, &(&1.out_shape == {2, 5, 5} and &1.out_type == {:f, 32}))
+      assert program.outputs |> List.flatten() |> length() == 3
+    end
+
+    test "casts only p back for an integer input" do
+      program = lu_program(:s32, {4, 4})
+
+      assert ops(program) ==
+               [:lu, :slice, :reshape, :slice, :reshape, :slice, :reshape, :as_type]
+
+      assert %{op: :as_type, out_type: {:s, 32}, out_shape: {4, 4}} =
+               List.last(program.instructions)
+
+      # `l` and `u` come out as `f32` and stay so.
+      types = for i <- program.instructions, i.op == :reshape, do: i.out_type
+      assert types == [{:f, 32}, {:f, 32}, {:f, 32}]
+    end
+
+    test "has no loop for f32 and integer input, and keeps the default for the others" do
+      for type <- [:f32, :s32, :u8] do
+        refute :while in ops(lu_program(type, {3, 3})), inspect(type)
+        assert :lu in ops(lu_program(type, {3, 3})), inspect(type)
+      end
+
+      for type <- [:f64, :c64, :bf16, :f16] do
+        program = lu_program(type, {3, 3})
+        assert :while in ops(program), inspect(type)
+        refute :lu in ops(program), inspect(type)
+      end
+    end
+
+    # The kernel takes one matrix; any other argument list keeps the default.
+    test "with arguments other than one tensor lowers its default" do
+      lu = %Nx.Block.LinAlg.LU{}
+      a = Nx.iota({3, 3}, type: :f32)
+
+      assert Block.decision(lu, []) == :default
+      assert Block.decision(lu, [a, a]) == :default
+
+      fun = fn x, y ->
+        Nx.block(lu, [x, y], x, fn _struct, p, q -> Nx.add(p, q) end)
+      end
+
+      program = lower(fun, [a, a])
+      assert ops(program) == [:add]
+      assert program.host_calls == []
+    end
+
+    test "lowers each batch rank to one kernel" do
+      for shape <- [{3, 3}, {2, 3, 3}, {2, 2, 4, 4}] do
+        program = lu_program(:f32, shape)
+        assert Enum.count(ops(program), &(&1 == :lu)) == 1, inspect(shape)
+        [lu | _] = program.instructions
+        rank = tuple_size(shape)
+        assert lu.out_shape == Tuple.insert_at(shape, rank - 2, 3)
+      end
+    end
+  end
+
+  describe "qr" do
+    defp qr_program(type, shape, opts \\ []) do
+      lower(&Nx.LinAlg.qr(&1, opts), [Nx.iota(shape, type: type)])
+    end
+
+    test "is one kernel, two slices and two reshapes, with q and r in the slices" do
+      program = qr_program(:f32, {2, 5, 3})
+      assert ops(program) == [:qr, :slice, :reshape, :slice, :reshape]
+
+      # Reduced mode of a tall matrix: q is 5 x 3, r is 3 x 3, so 15 + 9 values.
+      [qr | rest] = program.instructions
+      assert qr.out_type == {:f, 32}
+      assert qr.out_shape == {2, 24}
+      assert [{:input, 0}, eps] = qr.operands
+      assert Enum.at(program.constants, elem(eps, 1)) == {1.0e-10, {:f, 32}}
+
+      [q_slice, q, r_slice, r] = rest
+      assert {q_slice.out_shape, r_slice.out_shape} == {{2, 15}, {2, 9}}
+      assert {q.out_shape, r.out_shape} == {{2, 5, 3}, {2, 3, 3}}
+      assert Enum.all?([q, r], &(&1.out_type == {:f, 32}))
+
+      # The starts are 0 on the batch axis; on the last axis, 0 for q and 15 for r.
+      starts =
+        for s <- [q_slice, r_slice] do
+          for ref <- tl(s.operands), do: elem(Enum.at(program.constants, elem(ref, 1)), 0)
+        end
+
+      assert starts == [[0, 0], [0, 15]]
+      assert program.outputs |> List.flatten() |> length() == 2
+    end
+
+    test "sizes the parts by the mode and the shape" do
+      cases = [
+        {{5, 3}, :reduced, {5, 3}, {3, 3}},
+        {{5, 3}, :complete, {5, 5}, {5, 3}},
+        {{3, 5}, :reduced, {3, 3}, {3, 5}},
+        {{3, 5}, :complete, {3, 3}, {3, 5}},
+        {{4, 4}, :reduced, {4, 4}, {4, 4}},
+        {{2, 2, 4, 4}, :complete, {2, 2, 4, 4}, {2, 2, 4, 4}}
+      ]
+
+      for {shape, mode, q_shape, r_shape} <- cases do
+        program = qr_program(:f32, shape, mode: mode)
+        [qr | _] = program.instructions
+        [q, r] = for i <- program.instructions, i.op == :reshape, do: i.out_shape
+        assert {q, r} == {q_shape, r_shape}, inspect({shape, mode})
+
+        {m, n} = {elem(shape, tuple_size(shape) - 2), elem(shape, tuple_size(shape) - 1)}
+        batch = shape |> Tuple.to_list() |> Enum.drop(-2)
+        total = m * elem(q, tuple_size(q) - 1) + elem(r, tuple_size(r) - 2) * n
+        assert qr.out_shape == List.to_tuple(batch ++ [total]), inspect({shape, mode})
+      end
+    end
+
+    test "passes eps on as a constant, an integer one too" do
+      for eps <- [1.0e-6, 1] do
+        program = qr_program(:f32, {3, 3}, eps: eps)
+        [qr | _] = program.instructions
+        [_, eps_ref] = qr.operands
+        assert {^eps, {:f, 32}} = Enum.at(program.constants, elem(eps_ref, 1))
+      end
+    end
+
+    test "casts nothing for an integer input" do
+      program = qr_program(:s32, {4, 3})
+      assert ops(program) == [:qr, :slice, :reshape, :slice, :reshape]
+      assert hd(program.instructions).out_type == {:f, 32}
+    end
+
+    test "has no loop for f32 and integer input, and keeps the default for the others" do
+      for type <- [:f32, :s32, :u8] do
+        refute :while in ops(qr_program(type, {3, 3})), inspect(type)
+        assert :qr in ops(qr_program(type, {3, 3})), inspect(type)
+      end
+
+      for type <- [:f64, :c64, :bf16, :f16] do
+        program = qr_program(type, {3, 3})
+        assert :while in ops(program), inspect(type)
+        refute :qr in ops(program), inspect(type)
+      end
+    end
+
+    # The kernel takes one matrix; any other argument list keeps the default.
+    test "with arguments other than one tensor lowers its default" do
+      qr = %Nx.Block.LinAlg.QR{}
+      a = Nx.iota({3, 3}, type: :f32)
+
+      fun = fn x, y ->
+        Nx.block(qr, [x, y], x, fn _struct, p, q -> Nx.add(p, q) end)
+      end
+
+      program = lower(fun, [a, a])
+      assert ops(program) == [:add]
+      assert program.host_calls == []
+    end
+
+    test "lowers each batch rank to one kernel" do
+      for shape <- [{3, 3}, {2, 3, 3}, {2, 2, 4, 5}] do
+        program = qr_program(:f32, shape)
+        assert Enum.count(ops(program), &(&1 == :qr)) == 1, inspect(shape)
+        assert hd(program.instructions).out_shape |> tuple_size() == tuple_size(shape) - 1
+      end
     end
   end
 
