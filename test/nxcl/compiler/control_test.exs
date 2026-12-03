@@ -285,6 +285,105 @@ defmodule NxCL.ControlTest do
     acc
   end
 
+  # The counter is the last leaf, as in a row swap.
+  defn while_counter_last(x) do
+    {acc, _x, _k} =
+      while {acc = x, x, k = 0}, k < 5 do
+        {acc + x, x, k + 1}
+      end
+
+    acc
+  end
+
+  defn while_counter_mid(x) do
+    {acc, _k, _x} =
+      while {acc = x, k = 0, x}, k < 10 do
+        {acc + x, k + 3, x}
+      end
+
+    acc
+  end
+
+  defn while_down_mid(x) do
+    {acc, _k, _x} =
+      while {acc = x, k = 7, x}, k > 0 do
+        {acc + x, k + -2, x}
+      end
+
+    acc
+  end
+
+  defn while_counter_bound(x, n) do
+    {acc, _x, _k, _n} =
+      while {acc = x, x, k = 0, n}, k < n do
+        {acc + x, x, k + 1, n}
+      end
+
+    acc
+  end
+
+  # Leaf 0 has a literal start, but the predicate reads the sum, so the loop is dynamic.
+  defn while_sum_not_counter(x) do
+    {_i, acc} =
+      while {i = 0, acc = x}, Nx.sum(acc) < 20 do
+        {i + 1, acc + 1}
+      end
+
+    acc
+  end
+
+  # Leaf 0 has a literal start, but the predicate reads leaf 1, which starts at an input.
+  defn while_other_counter(x, s) do
+    {_i, _j, acc} =
+      while {i = 0, j = s, acc = x}, j < 5 do
+        {i + 1, j + 1, acc + 1}
+      end
+
+    acc
+  end
+
+  # The swap loop of a row exchange: one trip per entry, counter last, inside a static loop.
+  defn swap_entries(m, i, j) do
+    {m, _ri, _rj, _i, _j, _k} =
+      while {m, ri = m[i], rj = m[j], i, j, k = 0}, k < 4 do
+        m =
+          m
+          |> Nx.put_slice([i, k], Nx.reshape(Nx.slice(rj, [k], [1]), {1, 1}))
+          |> Nx.put_slice([j, k], Nx.reshape(Nx.slice(ri, [k], [1]), {1, 1}))
+
+        {m, ri, rj, i, j, k + 1}
+      end
+
+    m
+  end
+
+  defn swap_nested_0(m, i, j) do
+    {m, _o, _i, _j} =
+      while {m, o = 0, i, j}, o < 0 do
+        {swap_entries(m, i, j), o + 1, i, j}
+      end
+
+    m
+  end
+
+  defn swap_nested_1(m, i, j) do
+    {m, _o, _i, _j} =
+      while {m, o = 0, i, j}, o < 1 do
+        {swap_entries(m, i, j), o + 1, i, j}
+      end
+
+    m
+  end
+
+  defn swap_nested_3(m, i, j) do
+    {m, _o, _i, _j} =
+      while {m, o = 0, i, j}, o < 3 do
+        {swap_entries(m, i, j), o + 1, i, j}
+      end
+
+    m
+  end
+
   defn fill(x, n) do
     {_i, acc, _n} =
       while {i = 0, acc = x, n}, i < n do
@@ -382,6 +481,43 @@ defmodule NxCL.ControlTest do
 
         assert_same(&nest3/2, [x, pred({:s, 32}, 3)])
       end
+    end
+
+    test "a counter in any leaf of the carry" do
+      for type <- [{:f, 32}, {:s, 32}, {:u, 8}] do
+        x = loop_data(type, {3})
+
+        assert_same(&while_counter_last/1, [x])
+        assert_same(&while_counter_mid/1, [x])
+        assert_same(&while_down_mid/1, [x])
+
+        for trips <- [0, 1, 4] do
+          assert_same(&while_counter_bound/2, [x, pred({:s, 32}, trips)])
+        end
+      end
+    end
+
+    test "a loop whose predicate reads another leaf than a literal counter" do
+      x = loop_data({:f, 32}, {2})
+
+      for start <- [0, 3, 30] do
+        assert_same(&while_sum_not_counter/1, [Nx.tensor([start, 1], type: :f32)])
+      end
+
+      for s <- [5, 4, 1] do
+        assert_same(&while_other_counter/2, [x, pred({:s, 32}, s)])
+      end
+    end
+
+    test "a row swap loop inside a static loop, with 0, 1 and 3 outer trips" do
+      m = Nx.iota({4, 4}, type: :f32)
+      i = pred({:s, 32}, 1)
+      j = pred({:s, 32}, 3)
+
+      assert_same(&swap_nested_0/3, [m, i, j])
+      assert_same(&swap_nested_1/3, [m, i, j])
+      assert_same(&swap_nested_3/3, [m, i, j])
+      assert_same(&swap_nested_1/3, [m, i, i])
     end
 
     test "trip counts 0, 1, 10 and 1000" do

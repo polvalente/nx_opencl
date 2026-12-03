@@ -18,6 +18,79 @@ defmodule NxCL.Compiler.LowerTest do
     end
   end
 
+  defn counter_last(x) do
+    {acc, _k} =
+      while {acc = x, k = 0}, k < 5 do
+        {acc + 1, k + 1}
+      end
+
+    acc
+  end
+
+  defn counter_mid_step(x) do
+    {acc, _k, _y} =
+      while {acc = x, k = 0, y = x}, k < 10 do
+        {acc + 1, k + 3, y}
+      end
+
+    acc
+  end
+
+  defn counter_down_mid(x) do
+    {acc, _k, _y} =
+      while {acc = x, k = 7, y = x}, k > 0 do
+        {acc + 1, k + -2, y}
+      end
+
+    acc
+  end
+
+  defn counter_bound(x, n) do
+    {acc, _k, _n} =
+      while {acc = x, k = 0, n}, k < n do
+        {acc + 1, k + 1, n}
+      end
+
+    acc
+  end
+
+  defn sum_not_counter(x) do
+    {_i, acc} =
+      while {i = 0, acc = x}, Nx.sum(acc) < 20 do
+        {i + 1, acc + 1}
+      end
+
+    acc
+  end
+
+  defn other_counter(x, s) do
+    {_i, _j, acc} =
+      while {i = 0, j = s, acc = x}, j < 5 do
+        {i + 1, j + 1, acc + 1}
+      end
+
+    acc
+  end
+
+  defn nested_counter_last(x) do
+    {acc, _o} =
+      while {acc = x, o = 0}, o < 3 do
+        {acc, _k} =
+          while {acc, k = 0}, k < 4 do
+            {acc + 1, k + 1}
+          end
+
+        {acc, o + 1}
+      end
+
+    acc
+  end
+
+  defp while_attrs(program) do
+    assert [%Instruction{op: :while, attrs: attrs}] = program.instructions
+    attrs
+  end
+
   test "dot + add + sigmoid lowers instruction by instruction" do
     program =
       lower(
@@ -210,6 +283,32 @@ defmodule NxCL.Compiler.LowerTest do
 
       assert {[%Instruction{op: :add, operands: [{:const, _}, {:carry, 0}]}], _outs} =
                attrs[:body]
+    end
+
+    test "a counter in any leaf of the carry gives a static count" do
+      x = Nx.tensor([1.0, 2.0])
+
+      assert 5 == while_attrs(lower(&counter_last/1, [x]))[:static]
+      assert 4 == while_attrs(lower(&counter_mid_step/1, [x]))[:static]
+      assert 4 == while_attrs(lower(&counter_down_mid/1, [x]))[:static]
+    end
+
+    test "a counter against a tensor, or a predicate that reads another leaf, stays dynamic" do
+      x = Nx.tensor([1.0, 2.0])
+      n = Nx.tensor(3)
+
+      refute Keyword.has_key?(while_attrs(lower(&counter_bound/2, [x, n])), :static)
+      refute Keyword.has_key?(while_attrs(lower(&sum_not_counter/1, [x])), :static)
+      refute Keyword.has_key?(while_attrs(lower(&other_counter/2, [x, n])), :static)
+    end
+
+    test "a static loop nested in a static loop keeps both counts" do
+      attrs = while_attrs(lower(&nested_counter_last/1, [Nx.tensor([1.0, 2.0])]))
+      assert 3 == attrs[:static]
+
+      {instrs, _outs} = attrs[:body]
+      assert [%Instruction{attrs: inner}] = Enum.filter(instrs, &(&1.op == :while))
+      assert 4 == inner[:static]
     end
   end
 end
